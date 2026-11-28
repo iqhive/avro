@@ -326,6 +326,7 @@ func (g *Generator) Reset() {
 	g.imports = g.imports[:0]
 	g.thirdPartyImports = g.thirdPartyImports[:0]
 	g.typedefs = g.typedefs[:0]
+	g.typeenums = g.typeenums[:0]
 	clear(g.usedFieldTypes)
 	clear(g.typeNames)
 	g.nameClashes = g.nameClashes[:0]

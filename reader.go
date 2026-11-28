@@ -49,6 +49,10 @@ type Reader struct {
 	valuePaid  int64
 	slackUsed  int64
 	Error      error
+	// pending is an error the io.Reader returned together with data, which
+	// the next loadMore reports: io.Reader does not promise to return it
+	// again.
+	pending error
 }
 
 // NewReader creates a new Reader.
@@ -75,6 +79,7 @@ func (r *Reader) Reset(b []byte) *Reader {
 	r.valueStart = 0
 	r.valuePaid = 0
 	r.slackUsed = 0
+	r.pending = nil
 	r.Error = nil
 	return r
 }
@@ -157,6 +162,13 @@ func (r *Reader) loadMore() bool {
 		return false
 	}
 
+	if r.pending != nil {
+		if r.Error == nil {
+			r.Error = r.pending
+		}
+		return false
+	}
+
 	for {
 		n, err := r.reader.Read(r.buf)
 		if n == 0 {
@@ -167,6 +179,9 @@ func (r *Reader) loadMore() bool {
 				return false
 			}
 			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			r.pending = err
 		}
 
 		r.offset += int64(r.head)

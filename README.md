@@ -32,6 +32,7 @@ Fixed in iqhive/avro (each has a regression test, most in `fork_fixes_test.go`):
 - **Crashes**
   - Deep data for a recursive schema, a self-referential Go value, `type P *P` and recursive schema resolution overflowed the stack. `Config.MaxDepth` (default 10000) now bounds records, arrays and maps.
   - Encoding a nil `*big.Rat` or a missing field with a `null` union default, `Unmarshal` into `nil`, and a `UnionConverter` whose `ToAny` returned nil all panicked.
+  - A Go `any` holding its own address overflowed the stack on encode and decode.
 - **Denial of service**
   - Array and map block counts no longer drive allocation before the data arrives, and a map with `TextUnmarshaler` keys stops at its first error.
   - `fixed` sizes are capped at 16 MiB and decimal precision at 1000, PostgreSQL's maximum. A hostile schema could demand a terabyte, or unbounded work for every value.
@@ -39,6 +40,7 @@ Fixed in iqhive/avro (each has a regression test, most in `fork_fixes_test.go`):
   - Arrays of elements that take no bytes (`null`, empty records, zero-size `fixed`) could allocate without bound from five bytes, and skipping one could spin for centuries. A value may now hold 8 per byte plus a shared slack of 1024; this library writes them in blocks of at most 8, and a Java or Python block reads back up to 1040.
   - OCF blocks of records that take no bytes are bounded the same way.
   - An error in deeply nested data keeps only the 32 levels nearest its cause, instead of copying the message at every level.
+  - An `int` or `long` default of many digits took time quadratic in them to check: a 1 MB schema took more than a second to parse.
 - **Silent data loss**
   - Truncated input decoded without error, oversized integers wrapped, and `big.Rat` values decoded as 0.
   - Reused slices, maps, unions and converters kept the previous message's values.
@@ -49,16 +51,27 @@ Fixed in iqhive/avro (each has a regression test, most in `fork_fixes_test.go`):
   - `Decoder.Decode` returned `io.EOF` when its reader failed between values, and an OCF block with fewer records than it claimed read as the end of the file.
   - `gen` and `avrogen` merged records or enums sharing a short name across namespaces; they now fail.
   - Under schema resolution, a field missing from the Go struct was skipped in the reader's shape, misreading the fields after it.
+  - Parsing a schema into a shared cache rewrote schemas earlier parses had returned, racing with their users; such a schema could stop parsing on its own. An OCF header could do it to the application's schemas.
+  - A schema that met one name with two different definitions, such as its own type and one inside a cached type it names, was accepted, so its String disagreed with its own tree. It is now refused.
+  - A reader error returned together with data was dropped, so a stream cut by a failure could read as complete.
+  - `gen.Generator.Reset` kept the enum types, so a reused generator wrote a later schema's enum with an earlier schema's symbols.
 - **Schema registry client**
   - Subjects were not escaped in request paths, so `DeleteSubject("../config")` hit the global configuration. Empty payloads were refused as too short.
 - **Single-object encoding**
   - The decoders and the memory schema store now also accept Java's fingerprint for schemas with logical types. The fingerprint written is unchanged.
+  - Java's fingerprint for a schema holding an error record was refused: Java writes such a record as `record` in the form it hashes.
 - **Other**
   - Varints with bits past the type's width read as wrapped values, and skipping accepted over-long varints.
   - Skipping a `null` field failed, and a map record's union default was looked up by type instead of name.
   - The fixed-to-`uint64` codec raced under concurrent use.
   - Reader errors inside a string, bytes, fixed, float, double or boolean were reported as truncated input.
   - The OCF decoder could not read records that take no bytes, and data left after a block's last record is now an error, as in Java.
+  - The OCF decoder, and the encoder when appending to a file, reported a reader error or a cut outside a block's data as an invalid block. A failed read or a cut file looked like a corrupt one.
+  - One value that failed to encode broke an `Encoder` or `ocf.Encoder` for every later value; it now fails only itself.
+  - A Go `int` past 32 bits under a union with both `int` and `long` could not be encoded; it now takes the long branch.
+  - A pointer to an integer, such as a `*int`, under a union other than `["null", T]` could not be encoded, nor could a named integer type or a `uint8`, `uint16` or `uint32` under any union. A nil pointer now takes the null branch.
+  - Still not supported: a pointer to a non-integer type under a union with more than one non-null branch is refused, and such a union cannot be decoded into a typed Go integer; decode it into `any`.
+  - A decimal schema built in Go with a precision past 1000, a negative scale or a scale past its precision is now refused where it is used, as a parsed one is.
 
 ## Why this fork?
 

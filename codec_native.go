@@ -776,7 +776,7 @@ type bytesDecimalCodec struct {
 // *big.Rat): it sets the value, rather than storing a pointer over it.
 func (c *bytesDecimalCodec) Decode(ptr unsafe.Pointer, r *Reader) {
 	b := r.ReadBytes()
-	rat := ratFromBytes(r, b, c.scale)
+	rat := ratFromBytes(r, b, c.prec, c.scale)
 	if rat == nil {
 		return
 	}
@@ -785,10 +785,11 @@ func (c *bytesDecimalCodec) Decode(ptr unsafe.Pointer, r *Reader) {
 
 // unscaled returns r times 10^scale, truncated toward zero, as positive
 // values always were: big.Int's Div rounds a negative value away from zero.
-// It returns nil after reporting a scale past the maximum on w.
-func unscaled(w *Writer, r *big.Rat, scale int) *big.Int {
-	if scale > maxDecimalPrecision {
-		w.Error = fmt.Errorf("avro: cannot encode decimal: scale %d is greater than the maximum %d", scale, maxDecimalPrecision)
+// It returns nil after reporting a precision or scale the parser would refuse
+// on w.
+func unscaled(w *Writer, r *big.Rat, prec, scale int) *big.Int {
+	if !validDecimal(prec, scale) {
+		w.Error = errors.New("avro: cannot encode decimal: " + decimalSchemaError(prec, scale))
 		return nil
 	}
 	i := new(big.Int).Mul(r.Num(), new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil))
@@ -796,10 +797,11 @@ func unscaled(w *Writer, r *big.Rat, scale int) *big.Int {
 }
 
 // ratFromBytes decodes b as a two's-complement unscaled value scaled by
-// 10^scale. It returns nil after reporting a scale past the maximum on r.
-func ratFromBytes(r *Reader, b []byte, scale int) *big.Rat {
-	if scale > maxDecimalPrecision {
-		r.ReportError("decode decimal", fmt.Sprintf("scale %d is greater than the maximum %d", scale, maxDecimalPrecision))
+// 10^scale. It returns nil after reporting a precision or scale the parser
+// would refuse on r.
+func ratFromBytes(r *Reader, b []byte, prec, scale int) *big.Rat {
+	if !validDecimal(prec, scale) {
+		r.ReportError("decode decimal", decimalSchemaError(prec, scale))
 		return nil
 	}
 	num := (&big.Int{}).SetBytes(b)
@@ -812,7 +814,7 @@ func ratFromBytes(r *Reader, b []byte, scale int) *big.Rat {
 
 func (c *bytesDecimalCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 	r := (*big.Rat)(ptr)
-	i := unscaled(w, r, c.scale)
+	i := unscaled(w, r, c.prec, c.scale)
 	if i == nil {
 		return
 	}
@@ -851,7 +853,7 @@ type bytesDecimalPtrCodec struct {
 }
 
 func (c *bytesDecimalPtrCodec) Decode(ptr unsafe.Pointer, r *Reader) {
-	*(**big.Rat)(ptr) = ratFromBytes(r, r.ReadBytes(), c.scale)
+	*(**big.Rat)(ptr) = ratFromBytes(r, r.ReadBytes(), c.prec, c.scale)
 }
 
 func (c *bytesDecimalPtrCodec) Encode(ptr unsafe.Pointer, w *Writer) {
@@ -860,7 +862,7 @@ func (c *bytesDecimalPtrCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 		w.Error = errors.New("avro: cannot encode a nil *big.Rat as Avro bytes.decimal")
 		return
 	}
-	i := unscaled(w, r, c.scale)
+	i := unscaled(w, r, c.prec, c.scale)
 	if i == nil {
 		return
 	}

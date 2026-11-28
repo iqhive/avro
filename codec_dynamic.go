@@ -47,6 +47,12 @@ func (d *efaceDecoder) Decode(ptr unsafe.Pointer, r *Reader) {
 		return
 	}
 
+	// The pointer may lead back to this any, with no record in between to
+	// count against Config.MaxDepth, so that level counts.
+	if !r.enter() {
+		return
+	}
+	defer r.leave()
 	ptrType := typ.(*reflect2.UnsafePtrType)
 	ptrElemType := ptrType.Elem()
 	if reflect2.IsNil(*pObj) {
@@ -72,5 +78,19 @@ func (e *interfaceEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
 		return
 	}
 
+	if holdsPointer(obj) {
+		// The pointer may lead back to this any, with no record in between
+		// to count against Config.MaxDepth, so that level counts.
+		if !w.enter() {
+			return
+		}
+		w.WriteVal(e.schema, obj)
+		w.leave()
+		return
+	}
 	w.WriteVal(e.schema, obj)
+}
+
+func holdsPointer(obj any) bool {
+	return reflect.ValueOf(obj).Kind() == reflect.Pointer
 }

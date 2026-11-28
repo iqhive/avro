@@ -43,11 +43,9 @@ func write(b *strings.Builder, s avro.Schema, seen map[string]bool) {
 	}
 	switch s := s.(type) {
 	case *avro.RecordSchema:
-		typ := "record"
-		if s.IsError() {
-			typ = "error"
-		}
-		b.WriteString(`{"name":"` + s.FullName() + `","type":"` + typ + `","fields":[`)
+		// An error record too: Java's Schema.Type has no ERROR, so its form
+		// writes "record" for one.
+		b.WriteString(`{"name":"` + s.FullName() + `","type":"record","fields":[`)
 		for i, f := range s.Fields() {
 			if i > 0 {
 				b.WriteByte(',')

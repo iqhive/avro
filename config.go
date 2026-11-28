@@ -79,7 +79,9 @@ type Config struct {
 	// a record) nests 5000 records deep. Past it the decoder or encoder returns
 	// an error: each level is a step of Go recursion, so with no limit a small
 	// message for a recursive schema, or a Go value that refers to itself,
-	// would overflow the goroutine stack, which ends the program.
+	// would overflow the goroutine stack, which ends the program. A Go any
+	// that holds a pointer counts as a level too, as it may hold its own
+	// address.
 	MaxDepth int
 
 	// SlabSize is the size of the byte slab used by the Reader for small string/bytes allocations.

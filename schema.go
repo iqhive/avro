@@ -1824,6 +1824,15 @@ func defaultJSONInteger(value json.Number, allowFraction bool) (*big.Int, bool) 
 		return nil, false
 	}
 
+	if i, whole, isDecimal, ok := decimalInt64(value.String()); isDecimal {
+		if !ok || !allowFraction && !whole {
+			return nil, false
+		}
+		return big.NewInt(i), true
+	}
+
+	// Only a json.Number built in Go can be in another syntax, such as a
+	// hexadecimal float. big.Rat's parse takes time quadratic in the digits.
 	rat, ok := new(big.Rat).SetString(value.String())
 	if !ok || !allowFraction && !rat.IsInt() {
 		return nil, false
@@ -1833,6 +1842,79 @@ func defaultJSONInteger(value json.Number, allowFraction bool) (*big.Int, bool) 
 		return nil, false
 	}
 	return integer, true
+}
+
+// decimalInt64 reads s as a decimal number, as JSON writes one, in time
+// linear in its digits, where big.Rat's parse is quadratic in them. It
+// returns the number's integer part (truncated toward zero) and whether the
+// number has no fraction. isDecimal is false if s is in another syntax; ok is
+// false if the integer part does not fit an int64, or if the number is not
+// zero and its exponent does not fit an int32.
+func decimalInt64(s string) (i int64, whole, isDecimal, ok bool) {
+	negative := strings.HasPrefix(s, "-")
+	if negative || strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	intDigits := s[:digitsEnd(s, 0)]
+	s = s[len(intDigits):]
+	var fracDigits string
+	if strings.HasPrefix(s, ".") {
+		fracDigits = s[1:digitsEnd(s, 1)]
+		s = s[1+len(fracDigits):]
+	}
+	if intDigits == "" && fracDigits == "" {
+		return 0, false, false, false
+	}
+	// The digits, without leading zeros.
+	digits := strings.TrimLeft(intDigits+fracDigits, "0")
+	var exp int64
+	if strings.HasPrefix(s, "e") || strings.HasPrefix(s, "E") {
+		x, err := strconv.ParseInt(s[1:], 10, 32)
+		if errors.Is(err, strconv.ErrSyntax) {
+			return 0, false, false, false
+		}
+		if err != nil {
+			return 0, digits == "", true, digits == ""
+		}
+		exp, s = x, ""
+	}
+	if s != "" {
+		return 0, false, false, false
+	}
+
+	// How many of the digits come before the point.
+	point := int64(len(intDigits)) + exp - int64(len(intDigits)+len(fracDigits)-len(digits))
+	switch {
+	case digits == "":
+		return 0, true, true, true
+	case point <= 0:
+		return 0, false, true, true
+	case point > 19:
+		// More digits than an int64 holds.
+		return 0, false, true, false
+	}
+	end := min(int(point), len(digits))
+	whole = strings.TrimRight(digits[end:], "0") == ""
+	u, err := strconv.ParseUint(digits[:end]+strings.Repeat("0", int(point)-end), 10, 64)
+	switch {
+	case err != nil, u > 1<<63, u == 1<<63 && !negative:
+		return 0, false, true, false
+	case negative:
+		return -int64(u), whole, true, true
+	default:
+		return int64(u), whole, true, true
+	}
+}
+
+// digitsEnd returns the index of the first byte of s from start on that is not
+// a decimal digit.
+func digitsEnd(s string, start int) int {
+	for i := start; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return i
+		}
+	}
+	return len(s)
 }
 
 func isValidDefault(schema Schema, def any) (any, bool) {

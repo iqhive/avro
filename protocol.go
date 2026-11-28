@@ -246,7 +246,7 @@ func ParseProtocol(protocol string) (*Protocol, error) {
 		return nil, err
 	}
 
-	seen := seenCache{}
+	seen := newSeenCache()
 	return parseProtocol(m, seen, cache)
 }
 

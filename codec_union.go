@@ -661,7 +661,12 @@ func encoderOfResolverUnion(e *encoderContext, schema Schema, typ reflect2.Type)
 
 	names, err := e.cfg.resolver.Name(typ)
 	if err != nil {
-		return &errorEncoder{err: err}
+		if pointsToInteger(typ) {
+			return encoderOfPtrUnion(e, union, typ)
+		}
+		if names = integerUnionNames(typ.Kind()); names == nil {
+			return &errorEncoder{err: err}
+		}
 	}
 
 	var pos int
@@ -681,10 +686,107 @@ func encoderOfResolverUnion(e *encoderContext, schema Schema, typ reflect2.Type)
 
 	encoder := encoderOfType(e, schema, typ)
 
+	if schema.Type() == Int && typ.Kind() == reflect.Int && slices.Contains(names, string(Long)) {
+		if long, longPos := union.Types().Get(string(Long)); long != nil {
+			return &unionIntOrLongEncoder{
+				intPos:      pos,
+				longPos:     longPos,
+				intEncoder:  encoder,
+				longEncoder: encoderOfType(e, long, typ),
+			}
+		}
+	}
+
 	return &unionResolverEncoder{
 		pos:     pos,
 		encoder: encoder,
 	}
+}
+
+// integerUnionNames returns the union branches for an integer type the
+// resolver does not know, a named or an unsigned one: those of the basic type
+// of its kind, as the int and long codecs take it. Go's uint and uint64 have
+// none.
+func integerUnionNames(kind reflect.Kind) []string {
+	switch kind {
+	case reflect.Int:
+		return []string{string(Int), string(Long)}
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16:
+		return []string{string(Int)}
+	case reflect.Int64, reflect.Uint32:
+		return []string{string(Long)}
+	default:
+		return nil
+	}
+}
+
+// pointsToInteger reports whether typ is a pointer, or a pointer to pointers,
+// to an integer type.
+func pointsToInteger(typ reflect2.Type) bool {
+	if typ.Kind() != reflect.Pointer || pointsToItself(typ) {
+		return false
+	}
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.(*reflect2.UnsafePtrType).Elem()
+	}
+	switch typ.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+// encoderOfPtrUnion is for a pointer to an integer, such as a *int, which the
+// resolver does not know: nil goes in the union's null branch, and the value
+// it points to goes where that value's own type goes.
+func encoderOfPtrUnion(e *encoderContext, union *UnionSchema, typ reflect2.Type) ValEncoder {
+	encoder := createEncoderOfUnion(e, union, typ.(*reflect2.UnsafePtrType).Elem())
+	if _, failed := encoder.(*errorEncoder); failed {
+		return encoder
+	}
+	_, nullIdx := union.Types().Get(string(Null))
+	return &unionPtrEncoder{nullIdx: nullIdx, encoder: encoder}
+}
+
+type unionPtrEncoder struct {
+	// nullIdx is the null branch's index, or -1.
+	nullIdx int
+	encoder ValEncoder
+}
+
+func (e *unionPtrEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
+	p := *(*unsafe.Pointer)(ptr)
+	if p != nil {
+		e.encoder.Encode(p, w)
+		return
+	}
+	if e.nullIdx < 0 {
+		w.Error = errors.New("avro: cannot encode nil pointer under a union without null")
+		return
+	}
+	w.WriteInt(int32(e.nullIdx))
+}
+
+// unionIntOrLongEncoder writes a Go int under a union with both "int" and
+// "long". A value that fits an Avro int goes in the int branch, as every value
+// did before, and one that does not goes in the long branch.
+type unionIntOrLongEncoder struct {
+	intPos      int
+	longPos     int
+	intEncoder  ValEncoder
+	longEncoder ValEncoder
+}
+
+func (e *unionIntOrLongEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
+	if fitsInt(*(*int)(ptr)) {
+		w.WriteInt(int32(e.intPos))
+		e.intEncoder.Encode(ptr, w)
+		return
+	}
+	w.WriteInt(int32(e.longPos))
+	e.longEncoder.Encode(ptr, w)
 }
 
 type unionResolverEncoder struct {

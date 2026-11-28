@@ -308,18 +308,26 @@ func (d *Decoder) readBlock() int64 {
 		return 0
 	}
 
-	_ = d.reader.Peek()
-	if errors.Is(d.reader.Error, io.EOF) {
-		// There is no next block
+	// A reader error outside a block's data stays as it is, so that a
+	// failed read is not taken for a corrupt file, and the end of the input
+	// anywhere but before a block reads as io.ErrUnexpectedEOF.
+	if _ = d.reader.Peek(); d.reader.Error != nil {
+		// io.EOF: there is no next block.
 		return 0
 	}
 
 	count := d.reader.ReadLong()
+	if d.reader.Error != nil {
+		return 0
+	}
 	if count < 0 {
 		d.reader.ReportError("ocf decoder: read block", "negative record count")
 		return 0
 	}
 	size64 := d.reader.ReadLong()
+	if d.reader.Error != nil {
+		return 0
+	}
 	if size64 < 0 {
 		d.reader.ReportError("ocf decoder: read block", "block size is too small")
 		return 0
@@ -344,8 +352,10 @@ func (d *Decoder) readBlock() int64 {
 	}
 
 	var sync [16]byte
-	d.reader.Read(sync[:])
-	if d.sync != sync && !errors.Is(d.reader.Error, io.EOF) {
+	if d.reader.Read(sync[:]); d.reader.Error != nil {
+		return 0
+	}
+	if d.sync != sync {
 		d.reader.Error = errors.New("decoder: invalid block")
 		return 0
 	}
@@ -810,9 +820,11 @@ func skipToEnd(reader *avro.Reader, sync [16]byte) error {
 		}
 
 		var synMark [16]byte
-		reader.Read(synMark[:])
-		if sync != synMark && !errors.Is(reader.Error, io.EOF) {
-			reader.Error = errors.New("invalid block")
+		if reader.Read(synMark[:]); reader.Error != nil {
+			return reader.Error
+		}
+		if sync != synMark {
+			return errors.New("invalid block")
 		}
 	}
 }

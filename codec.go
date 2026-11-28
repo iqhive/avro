@@ -19,10 +19,11 @@ var (
 	durType          = reflect.TypeFor[LogicalDuration]()
 )
 
-// errMaxDepth is the error for records, arrays and maps nested deeper than
-// Config.MaxDepth. Decoders and encoders return it as it is, without the
-// context they add to other errors on the way out.
-var errMaxDepth = errors.New("avro: records, arrays and maps are nested deeper than Config.MaxDepth")
+// errMaxDepth is the error for nesting deeper than Config.MaxDepth: of records,
+// arrays and maps, and of Go values held by an any as a pointer. Decoders and
+// encoders return it as it is, without the context they add to other errors
+// on the way out.
+var errMaxDepth = errors.New("avro: values are nested deeper than Config.MaxDepth")
 
 // maxErrorContext is how many levels of context (a field name, a Go type) an
 // error collects on its way out of nested values. Each level builds a message

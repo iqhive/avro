@@ -81,15 +81,20 @@ func ParseBytesWithCache(schema []byte, namespace string, cache *SchemaCache) (S
 	internalCache := &SchemaCache{}
 	internalCache.AddAll(cache)
 
-	seen := seenCache{}
+	seen := newSeenCache()
 	s, err := parseType(namespace, parsed, seen, internalCache)
 	if err != nil {
 		return nil, err
 	}
 
+	// derefSchema writes into the new schemas, so it runs before they are in
+	// cache, where other goroutines can find them.
+	if s, err = derefSchema(s, seen.earlier); err != nil {
+		return nil, err
+	}
 	cache.AddAll(internalCache)
 
-	return derefSchema(s), nil
+	return s, nil
 }
 
 // unmarshalSchemaJSON decodes the JSON of a schema or protocol into v with
@@ -119,7 +124,7 @@ func parseType(namespace string, v any, seen seenCache, cache *SchemaCache) (Sch
 		return &NullSchema{}, nil
 
 	case string:
-		return parsePrimitiveType(namespace, val, cache)
+		return parsePrimitiveType(namespace, val, seen, cache)
 
 	case map[string]any:
 		return parseComplexType(namespace, val, seen, cache)
@@ -131,7 +136,7 @@ func parseType(namespace string, v any, seen seenCache, cache *SchemaCache) (Sch
 	return nil, fmt.Errorf("avro: unknown type: %v", v)
 }
 
-func parsePrimitiveType(namespace, s string, cache *SchemaCache) (Schema, error) {
+func parsePrimitiveType(namespace, s string, seen seenCache, cache *SchemaCache) (Schema, error) {
 	typ := Type(s)
 	switch typ {
 	case Null:
@@ -141,8 +146,10 @@ func parsePrimitiveType(namespace, s string, cache *SchemaCache) (Schema, error)
 		return parsePrimitive(typ, nil)
 
 	default:
-		schema := cache.Get(fullName(namespace, s))
+		name := fullName(namespace, s)
+		schema := cache.Get(name)
 		if schema != nil {
+			seen.fromCache(name, schema)
 			return schema, nil
 		}
 
@@ -685,43 +692,56 @@ func decodeMap(in, v any, meta *mapstructure.Metadata) error {
 	return decoder.Decode(in)
 }
 
-func derefSchema(schema Schema) Schema {
-	seen := map[string]struct{}{}
-
-	return walkSchema(schema, func(schema Schema) Schema {
-		if ns, ok := schema.(NamedSchema); ok {
-			if _, hasSeen := seen[ns.FullName()]; hasSeen {
-				// This NamedSchema has been seen in this run, it needs
-				// to be turned into a reference. It is possible it was
-				// dereferenced in a previous run.
-				return NewRefSchema(ns)
-			}
-
-			seen[ns.FullName()] = struct{}{}
-			return schema
-		}
-
-		ref, isRef := schema.(*RefSchema)
-		if !isRef {
-			return schema
-		}
-
-		if _, haveSeen := seen[ref.Schema().FullName()]; !haveSeen {
-			seen[ref.Schema().FullName()] = struct{}{}
-			return ref.Schema()
-		}
-		return schema
-	})
+// derefSchema writes the first use of each named type in schema as the type's
+// definition and every later use as a reference, so that schema's String
+// defines each type once and parses on its own. It writes only into the
+// schemas this parse created. A schema this parse took from the cache
+// (earlier holds those) belongs to an earlier parse and may be in use in
+// other goroutines, so where one has to change, a copy of it takes the
+// change. It refuses a schema that holds two different definitions of one
+// name, as Java does.
+func derefSchema(schema Schema, earlier map[Schema]struct{}) (Schema, error) {
+	d := &dereferencer{seen: map[string]NamedSchema{}, earlier: earlier, alike: map[NamedSchema]struct{}{}}
+	s, _ := d.walk(schema, false)
+	if d.err != nil {
+		return nil, d.err
+	}
+	return s, nil
 }
 
-type seenCache map[string]struct{}
+// seenCache holds what one parse has met: the names and aliases it defined,
+// which may not repeat, and the schemas it took from the cache that were
+// there before it began (see derefSchema). Its copies share both.
+type seenCache struct {
+	names   map[string]struct{}
+	earlier map[Schema]struct{}
+}
+
+func newSeenCache() seenCache {
+	return seenCache{names: map[string]struct{}{}, earlier: map[Schema]struct{}{}}
+}
 
 func (c seenCache) Add(name string) error {
-	if _, ok := c[name]; ok {
+	if _, ok := c.names[name]; ok {
 		return fmt.Errorf("duplicate name %q", name)
 	}
-	c[name] = struct{}{}
+	c.names[name] = struct{}{}
 	return nil
+}
+
+// fromCache records schema, which the cache holds under name, as an earlier
+// parse's unless this parse put it there.
+func (c seenCache) fromCache(name string, schema Schema) {
+	if _, ours := c.names[name]; ours {
+		return
+	}
+	c.addEarlier(schema)
+}
+
+func (c seenCache) addEarlier(schema Schema) {
+	if hasChildren(schema) {
+		c.earlier[schema] = struct{}{}
+	}
 }
 
 // addAliases registers the aliases of schema, which the cache holds as entry
@@ -743,6 +763,9 @@ func addAliases(schema NamedSchema, entry Schema, seen seenCache, cache *SchemaC
 			return fmt.Errorf("avro: alias %q conflicts with an existing schema name", alias)
 		}
 		if existing := cache.Get(alias); existing != nil && definesName(existing, alias) {
+			// The alias, now one of this parse's names, still finds an
+			// earlier parse's schema.
+			seen.addEarlier(existing)
 			continue
 		}
 		cache.Add(alias, entry)
