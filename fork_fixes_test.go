@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1448,4 +1450,528 @@ func TestFix_UnionConverterToAnyTypedNil(t *testing.T) {
 		_, err = avro.Marshal(avro.MustParse(`["long","string"]`), &typedNilUnionConverter{})
 	})
 	require.Error(t, err)
+}
+
+// Parsing a schema into a cache that held types an earlier parse defined
+// (avro.Parse shares DefaultSchemaCache, and ocf.NewDecoder and the registry
+// client parse into it) rewrote the earlier parse's schemas. A type the new
+// schema named first became a reference inside the earlier schema, whose
+// String then named a type it no longer defined: it no longer parsed on its
+// own, and an OCF file written with it could not be read. A type taken alone
+// out of an earlier schema had a definition it shared with its parent copied
+// into it, so the parent defined that type twice. Schemas added to a cache by
+// hand were rewritten the same way.
+func TestFix_ParseLeavesEarlierSchemasAlone(t *testing.T) {
+	cache := &avro.SchemaCache{}
+	x, err := avro.ParseWithCache(`{"type":"record","name":"X","namespace":"fixes.deref","fields":[
+		{"name":"a","type":{"type":"record","name":"A","fields":[{"name":"n","type":"int"}]}},
+		{"name":"y","type":{"type":"record","name":"Y","fields":[{"name":"a","type":"A"}]}}]}`, "", cache)
+	require.NoError(t, err)
+	before := x.String()
+
+	value := map[string]any{"a": map[string]any{"n": 1}, "y": map[string]any{"a": map[string]any{"n": 2}}}
+	for _, tc := range []struct {
+		schema string
+		value  any
+	}{
+		{
+			schema: `{"type":"record","name":"fixes.deref.Z","fields":[
+				{"name":"y","type":"fixes.deref.Y"},{"name":"x","type":"fixes.deref.X"}]}`,
+			value: map[string]any{"y": map[string]any{"a": map[string]any{"n": 3}}, "x": value},
+		},
+		{
+			schema: `{"type":"record","name":"fixes.deref.W","fields":[{"name":"y","type":"fixes.deref.Y"}]}`,
+			value:  map[string]any{"y": map[string]any{"a": map[string]any{"n": 4}}},
+		},
+		{schema: `"fixes.deref.Y"`, value: map[string]any{"a": map[string]any{"n": 5}}},
+		{
+			// An alias that names an earlier type leaves the name to it.
+			schema: `{"type":"record","name":"fixes.deref.V","aliases":["fixes.deref.X"],"fields":[
+				{"name":"y","type":"fixes.deref.Y"},{"name":"x","type":"fixes.deref.X"}]}`,
+			value: map[string]any{"y": map[string]any{"a": map[string]any{"n": 6}}, "x": value},
+		},
+	} {
+		got, err := avro.ParseWithCache(tc.schema, "", cache)
+		require.NoError(t, err)
+		assert.Equal(t, before, x.String(), "X after parsing %s", tc.schema)
+
+		alone, err := avro.ParseWithCache(got.String(), "", &avro.SchemaCache{})
+		if assert.NoError(t, err, "what parsing %s returned, on its own", tc.schema) {
+			data, err := avro.Marshal(got, tc.value)
+			require.NoError(t, err)
+			var back any
+			require.NoError(t, avro.Unmarshal(alone, data, &back))
+			assert.Equal(t, tc.value, back)
+		}
+	}
+	_, err = avro.ParseWithCache(x.String(), "", &avro.SchemaCache{})
+	assert.NoError(t, err, "X on its own")
+
+	byHand := &avro.SchemaCache{}
+	xs := avro.NewArraySchema(x)
+	byHand.Add("fixes.deref.Xs", xs)
+	byHand.Add("fixes.deref.A", x.(*avro.RecordSchema).Fields()[0].Type())
+	xsBefore := xs.String()
+	got, err := avro.ParseWithCache(`{"type":"record","name":"fixes.deref.U","fields":[
+		{"name":"a","type":"fixes.deref.A"},{"name":"xs","type":"fixes.deref.Xs"}]}`, "", byHand)
+	require.NoError(t, err)
+	assert.Equal(t, before, x.String(), "X after parsing a schema that names it in a cache filled by hand")
+	assert.Equal(t, xsBefore, xs.String(), "a schema added to a cache by hand")
+	_, err = avro.ParseWithCache(got.String(), "", &avro.SchemaCache{})
+	assert.NoError(t, err, "the schema parsed from a cache filled by hand, on its own")
+}
+
+// The same rewrite wrote into the earlier parse's schemas, even where it
+// changed nothing, racing with every goroutine that used them (go test -race
+// reports it).
+func TestFix_ParseDoesNotWriteEarlierSchemas(t *testing.T) {
+	cache := &avro.SchemaCache{}
+	x, err := avro.ParseWithCache(`{"type":"record","name":"fixes.race.X","fields":[
+		{"name":"y","type":{"type":"record","name":"Y","fields":[{"name":"a","type":"int"}]}}]}`, "", cache)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			_ = x.String()
+		}
+	})
+	for range 50 {
+		for _, s := range []string{
+			`{"type":"record","name":"fixes.race.Z","fields":[{"name":"x","type":"fixes.race.X"}]}`,
+			`{"type":"record","name":"fixes.race.W","fields":[{"name":"y","type":"fixes.race.Y"},{"name":"x","type":"fixes.race.X"}]}`,
+		} {
+			_, err := avro.ParseWithCache(s, "", cache)
+			assert.NoError(t, err)
+		}
+	}
+	wg.Wait()
+}
+
+// An int or long default was checked exactly through big.Rat, whose parse is
+// quadratic in the digits: a schema from an OCF header or a registry with a
+// default of a million digits took more than a second to parse, against
+// milliseconds for the same schema with a string default.
+func TestFix_LongNumericDefaultsParseInLinearTime(t *testing.T) {
+	const n = 1_000_000
+	threes, zeros := strings.Repeat("3", n), strings.Repeat("0", n)
+	parse := func(typ, def string) (any, time.Duration, error) {
+		start := time.Now()
+		s, err := avro.ParseWithCache(`{"type":"record","name":"R","fields":[
+			{"name":"n","type":"`+typ+`","default":`+def+`}]}`, "", &avro.SchemaCache{})
+		took := time.Since(start)
+		if err != nil {
+			return nil, took, err
+		}
+		return s.(*avro.RecordSchema).Fields()[0].Default(), took, nil
+	}
+
+	_, baseline, err := parse("string", `"`+threes+`"`)
+	require.NoError(t, err)
+	limit := 10*baseline + 50*time.Millisecond
+	for _, tc := range []struct {
+		typ, def string
+		want     any
+	}{
+		{"long", "1." + threes, int64(1)},
+		{"long", "-7." + threes, int64(-7)},
+		{"long", "-9223372036854775808." + threes, int64(math.MinInt64)},
+		{"long", "123" + zeros[:5000] + "e-5001", int64(12)},
+		{"long", "1" + zeros[:17] + "." + threes, int64(1e17)},
+		{"int", "1." + zeros, 1},
+		{"int", "-12" + zeros[:5000] + "e-5000", -12},
+	} {
+		got, took, err := parse(tc.typ, tc.def)
+		require.NoError(t, err, "%s default %.30s...", tc.typ, tc.def)
+		assert.Equal(t, tc.want, got, "%s default %.30s...", tc.typ, tc.def)
+		assert.Less(t, took, limit, "%s default %.30s... (a string default of the same size took %v)", tc.typ, tc.def, baseline)
+	}
+
+	for _, tc := range []struct{ typ, def string }{
+		{"int", "1." + zeros + "1"},
+		{"long", "9223372036854775808." + threes},
+		{"long", "-9223372036854775809." + threes},
+	} {
+		_, took, err := parse(tc.typ, tc.def)
+		assert.Error(t, err, "%s default %.30s...", tc.typ, tc.def)
+		assert.Less(t, took, limit, "%s default %.30s... (a string default of the same size took %v)", tc.typ, tc.def, baseline)
+	}
+}
+
+// dataThenError returns all its data together with err from one Read, as
+// io.Reader allows, and io.EOF from then on, as net/http's response body does
+// after a Content-Length body ends early.
+type dataThenError struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *dataThenError) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	return copy(p, r.data), r.err
+}
+
+// The Reader dropped an error a Read returned with data and called Read
+// again, so when that Read returned io.EOF a stream cut by a failure read as
+// complete, and a value cut by one read as truncated input.
+func TestFix_ReaderKeepsAnErrorReturnedWithData(t *testing.T) {
+	boom := errors.New("connection reset")
+	schema := avro.MustParse(`"long"`)
+
+	dec := avro.NewDecoderForSchema(schema, &dataThenError{data: longs(1, 2), err: boom})
+	var got []int64
+	var err error
+	for {
+		var v int64
+		if err = dec.Decode(&v); err != nil {
+			break
+		}
+		got = append(got, v)
+	}
+	assert.Equal(t, []int64{1, 2}, got)
+	assert.ErrorIs(t, err, boom, "between values")
+
+	var v int64
+	dec = avro.NewDecoderForSchema(schema, &dataThenError{data: []byte{0x80}, err: boom})
+	assert.ErrorIs(t, dec.Decode(&v), boom, "inside a value")
+
+	// io.EOF with the last bytes is still the clean end of the stream.
+	dec = avro.NewDecoderForSchema(schema, &dataThenError{data: longs(3), err: io.EOF})
+	require.NoError(t, dec.Decode(&v))
+	assert.Equal(t, int64(3), v)
+	assert.Equal(t, io.EOF, dec.Decode(&v))
+}
+
+// The decimal cap held for parsed schemas, and where a decimal is used for
+// the scale of one built in Go, but not for its precision: a Go-built decimal
+// of precision 5000 encoded and decoded values of thousands of digits. A
+// negative scale read as scale 0, and a scale past the precision was taken
+// as it was. A decimal the parser would refuse is now an error where it is
+// used.
+func TestFix_DecimalPrecisionCappedWhereUsed(t *testing.T) {
+	for _, tc := range []struct{ prec, scale int }{{5000, 2}, {1001, 0}, {10, -5}, {10, 20}, {0, 0}} {
+		name := fmt.Sprintf("precision %d, scale %d", tc.prec, tc.scale)
+		bytesDec := avro.NewPrimitiveSchema(avro.Bytes, avro.NewDecimalLogicalSchema(tc.prec, tc.scale))
+		fixedDec, err := avro.NewFixedSchema("F", "", 8, avro.NewDecimalLogicalSchema(tc.prec, tc.scale))
+		require.NoError(t, err)
+
+		_, err = avro.Marshal(bytesDec, big.NewRat(1, 1))
+		assert.Error(t, err, "encode bytes.decimal from *big.Rat, %s", name)
+		_, err = avro.Marshal(bytesDec, *big.NewRat(1, 1))
+		assert.Error(t, err, "encode bytes.decimal from big.Rat, %s", name)
+		_, err = avro.Marshal(fixedDec, big.NewRat(1, 1))
+		assert.Error(t, err, "encode fixed.decimal, %s", name)
+
+		var rat big.Rat
+		assert.Error(t, avro.Unmarshal(bytesDec, []byte{0x02, 0x01}, &rat), "decode bytes.decimal into big.Rat, %s", name)
+		var ptr *big.Rat
+		assert.Error(t, avro.Unmarshal(bytesDec, []byte{0x02, 0x01}, &ptr), "decode bytes.decimal into *big.Rat, %s", name)
+		var got any
+		assert.Error(t, avro.Unmarshal(bytesDec, []byte{0x02, 0x01}, &got), "decode bytes.decimal into any, %s", name)
+		assert.Error(t, avro.Unmarshal(fixedDec, make([]byte, 8), &got), "decode fixed.decimal, %s", name)
+		r := avro.NewReader(nil, 0).Reset([]byte{0x02, 0x01})
+		r.ReadNext(bytesDec)
+		assert.Error(t, r.Error, "ReadNext, %s", name)
+	}
+
+	// At the cap a decimal still works.
+	atCap := avro.NewPrimitiveSchema(avro.Bytes, avro.NewDecimalLogicalSchema(1000, 2))
+	data, err := avro.Marshal(atCap, big.NewRat(1, 4))
+	require.NoError(t, err)
+	var rat big.Rat
+	require.NoError(t, avro.Unmarshal(atCap, data, &rat))
+	assert.Equal(t, big.NewRat(1, 4), &rat)
+}
+
+// A Go any that held its own address led the decoder round the loop with no
+// record in between, so Config.MaxDepth never counted a level: the same fatal
+// stack overflow as a cyclic struct. The depth error must not say only
+// records, arrays and maps nest too deep, as none is in the loop.
+func TestFix_DecodeIntoAnyHoldingItself(t *testing.T) {
+	inChild(t, func() {
+		debug.SetMaxStack(64 << 20)
+		schema := avro.MustParse(`{"type":"record","name":"fixes.SelfAny","fields":[{"name":"a","type":"long"}]}`)
+		var v any
+		v = &v
+		if err := avro.Unmarshal(schema, []byte{0x02}, &v); !isAnyDepthError(err) {
+			childFail(fmt.Sprintf("decoding into an any that holds itself returned %v", err))
+		}
+	})
+}
+
+// The encoder looped the same way over a Go any that held its own address.
+func TestFix_EncodeAnyHoldingItself(t *testing.T) {
+	inChild(t, func() {
+		debug.SetMaxStack(64 << 20)
+		schema := avro.MustParse(`{"type":"record","name":"fixes.SelfAny","fields":[{"name":"a","type":"long"}]}`)
+		var v any
+		v = &v
+		if _, err := avro.Marshal(schema, &v); !isAnyDepthError(err) {
+			childFail(fmt.Sprintf("encoding an any that holds itself returned %v", err))
+		}
+	})
+}
+
+// isAnyDepthError reports whether err is the depth error, worded so that it
+// fits a loop through a Go any.
+func isAnyDepthError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Config.MaxDepth") &&
+		!strings.Contains(err.Error(), "records, arrays and maps")
+}
+
+// One value that failed to encode broke an Encoder for good: every later
+// Encode returned the first error until Reset, so a producer that logged and
+// skipped a bad value stopped producing. A failed value now fails only
+// itself, and none of its bytes reach the stream.
+func TestFix_EncoderCarriesOnAfterAFailedValue(t *testing.T) {
+	schema := avro.MustParse(`{"type":"record","name":"fixes.Pair","fields":[
+		{"name":"a","type":"long"},{"name":"b","type":{"type":"enum","name":"fixes.Sym","symbols":["X","Y"]}}]}`)
+	type pair struct {
+		A int64  `avro:"a"`
+		B string `avro:"b"`
+	}
+	var buf bytes.Buffer
+	enc := avro.NewEncoderForSchema(schema, &buf)
+	require.NoError(t, enc.Encode(pair{A: 1, B: "X"}))
+	require.Error(t, enc.Encode(pair{A: 3, B: "Z"}), "b is not a symbol")
+	require.NoError(t, enc.Encode(pair{A: 4, B: "Y"}), "the value after the failed one")
+
+	dec := avro.NewDecoderForSchema(schema, &buf)
+	var got []pair
+	for {
+		var p pair
+		if err := dec.Decode(&p); err != nil {
+			require.Equal(t, io.EOF, err)
+			break
+		}
+		got = append(got, p)
+	}
+	assert.Equal(t, []pair{{A: 1, B: "X"}, {A: 4, B: "Y"}}, got)
+}
+
+// A Go int under a union with both "int" and "long" took the int branch,
+// chosen by type alone. Since the fork refuses an int that does not fit an
+// Avro int, a value past 32 bits could not be encoded at all, though the long
+// branch holds it. It now takes the long branch; a value that fits still
+// takes the int branch.
+func TestFix_GoIntPastInt32TakesTheLongBranch(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("a Go int always fits an Avro int here")
+	}
+	wide := int64(5_000_000_000)
+	for _, s := range []string{`["null","int","long"]`, `["long","int"]`} {
+		union := avro.MustParse(s).(*avro.UnionSchema)
+		_, intPos := union.Types().Get("int")
+		_, longPos := union.Types().Get("long")
+
+		data, err := avro.Marshal(union, int(wide))
+		require.NoError(t, err, s)
+		assert.Equal(t, longs(int64(longPos), wide), data, s)
+		var got any
+		require.NoError(t, avro.Unmarshal(union, data, &got), s)
+		assert.Equal(t, wide, got, s)
+
+		data, err = avro.Marshal(union, 7)
+		require.NoError(t, err, s)
+		assert.Equal(t, longs(int64(intPos), 7), data, s)
+	}
+
+	_, err := avro.Marshal(avro.MustParse(`["null","int"]`), int(wide))
+	assert.Error(t, err, "a union without long")
+}
+
+// A schema that named a type from the cache and also defined a type of a name
+// used inside it parsed, though the two definitions differed: its String kept
+// the first, its tree used the other and the cache took the parse's own, so
+// data written with the schema did not read back with its String. Two earlier
+// parses' definitions of one name, met in one schema, did the same. Such a
+// schema is now refused, as Java refuses it; one whose definitions agree, as
+// after parsing the same schema again, still parses.
+func TestFix_ParseRefusesTwoDefinitionsOfOneName(t *testing.T) {
+	enum := func(symbols string) string {
+		return `{"type":"enum","name":"fixes.redef.E","symbols":[` + symbols + `]}`
+	}
+	x := func(symbols string) string {
+		return `{"type":"record","name":"fixes.redef.X","fields":[{"name":"e","type":` + enum(symbols) + `}]}`
+	}
+	cache := &avro.SchemaCache{}
+	_, err := avro.ParseWithCache(x(`"A","B"`), "", cache)
+	require.NoError(t, err)
+
+	for _, s := range []string{
+		`{"type":"record","name":"fixes.redef.Z1","fields":[
+			{"name":"x","type":"fixes.redef.X"},{"name":"e2","type":` + enum(`"P","Q","R"`) + `}]}`,
+		`{"type":"record","name":"fixes.redef.Z2","fields":[
+			{"name":"e2","type":` + enum(`"P","Q","R"`) + `},{"name":"x","type":"fixes.redef.X"}]}`,
+	} {
+		_, err := avro.ParseWithCache(s, "", cache)
+		assert.ErrorContains(t, err, `duplicate name "fixes.redef.E" with a different definition`, s)
+	}
+	cached := cache.Get("fixes.redef.E")
+	require.NotNil(t, cached)
+	assert.Equal(t, `{"name":"fixes.redef.E","type":"enum","symbols":["A","B"]}`, cached.(*avro.RefSchema).Schema().String(),
+		"a refused parse leaves the cache alone")
+
+	got, err := avro.ParseWithCache(`{"type":"record","name":"fixes.redef.Z3","fields":[
+		{"name":"x","type":"fixes.redef.X"},{"name":"e2","type":`+enum(`"A","B"`)+`}]}`, "", cache)
+	require.NoError(t, err, "a second definition that agrees")
+	alone, err := avro.ParseWithCache(got.String(), "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	value := map[string]any{"x": map[string]any{"e": "B"}, "e2": "A"}
+	data, err := avro.Marshal(got, value)
+	require.NoError(t, err)
+	var back any
+	require.NoError(t, avro.Unmarshal(alone, data, &back))
+	assert.Equal(t, value, back)
+
+	// W holds the E an earlier parse of X defined.
+	cache = &avro.SchemaCache{}
+	_, err = avro.ParseWithCache(x(`"A","B"`), "", cache)
+	require.NoError(t, err)
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.W","fields":[{"name":"e","type":"fixes.redef.E"}]}`, "", cache)
+	require.NoError(t, err)
+	_, err = avro.ParseWithCache(x(`"A","B"`), "", cache)
+	require.NoError(t, err, "the same schema again")
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.V1","fields":[
+		{"name":"x","type":"fixes.redef.X"},{"name":"w","type":"fixes.redef.W"}]}`, "", cache)
+	require.NoError(t, err, "two earlier definitions that agree")
+	_, err = avro.ParseWithCache(x(`"C"`), "", cache)
+	require.NoError(t, err, "a later parse may define a cached name again")
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.V2","fields":[
+		{"name":"x","type":"fixes.redef.X"},{"name":"w","type":"fixes.redef.W"}]}`, "", cache)
+	assert.ErrorContains(t, err, `duplicate name "fixes.redef.E" with a different definition`, "two earlier definitions that differ")
+
+	// Records compare field by field, a recursive one included.
+	cache = &avro.SchemaCache{}
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.R","fields":[
+		{"name":"l","type":{"type":"record","name":"fixes.redef.L","fields":[
+			{"name":"n","type":"int"},{"name":"next","type":["null","fixes.redef.L"]}]}}]}`, "", cache)
+	require.NoError(t, err)
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.S1","fields":[
+		{"name":"r","type":"fixes.redef.R"},
+		{"name":"l2","type":{"type":"record","name":"fixes.redef.L","fields":[
+			{"name":"n","type":"long"},{"name":"next","type":["null","fixes.redef.L"]}]}}]}`, "", cache)
+	assert.ErrorContains(t, err, `duplicate name "fixes.redef.L" with a different definition`, "a record that differs")
+	_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.S2","fields":[
+		{"name":"r","type":"fixes.redef.R"},
+		{"name":"l2","type":{"type":"record","name":"fixes.redef.L","fields":[
+			{"name":"n","type":"int"},{"name":"next","type":["null","fixes.redef.L"]}]}}]}`, "", cache)
+	assert.NoError(t, err, "a recursive record that agrees")
+
+	// One refused case for each part of a definition, each differing from
+	// the cached type in that part alone.
+	for _, tc := range []struct{ what, cachedType, cached, ownType, own string }{
+		{"a union branch", "record", `{"name":"u","type":["null","int"]}`, "record", `{"name":"u","type":["null","long"]}`},
+		{"array items", "record", `{"name":"a","type":{"type":"array","items":"int"}}`, "record", `{"name":"a","type":{"type":"array","items":"long"}}`},
+		{"map values", "record", `{"name":"m","type":{"type":"map","values":"int"}}`, "record", `{"name":"m","type":{"type":"map","values":"long"}}`},
+		{"a field name", "record", `{"name":"x","type":"int"}`, "record", `{"name":"y","type":"int"}`},
+		{"error against record", "error", `{"name":"x","type":"int"}`, "record", `{"name":"x","type":"int"}`},
+	} {
+		cache := &avro.SchemaCache{}
+		_, err := avro.ParseWithCache(`{"type":"record","name":"fixes.redef.P","fields":[
+			{"name":"q","type":{"type":"`+tc.cachedType+`","name":"fixes.redef.Q","fields":[`+tc.cached+`]}}]}`, "", cache)
+		require.NoError(t, err, tc.what)
+		_, err = avro.ParseWithCache(`{"type":"record","name":"fixes.redef.T","fields":[
+			{"name":"p","type":"fixes.redef.P"},
+			{"name":"q2","type":{"type":"`+tc.ownType+`","name":"fixes.redef.Q","fields":[`+tc.own+`]}}]}`, "", cache)
+		assert.ErrorContains(t, err, `duplicate name "fixes.redef.Q" with a different definition`, tc.what)
+	}
+}
+
+type (
+	fixCount int
+	fixWide  int64
+	fixSmall uint16
+)
+
+// A pointer to an integer under a union of more than two branches, such as a
+// *int under ["null","int","long"], went to the type resolver, which knows no
+// pointer types: every value failed with "unable to resolve type *int". So
+// did a named integer type, or a uint8, uint16 or uint32, held by value under
+// any union. A nil pointer now
+// takes the null branch, and the value it points to takes the branch its type
+// takes held by value; a Go int that fits an Avro int takes "int", and one
+// that does not takes "long".
+func TestFix_PointerToIntegerUnderAUnion(t *testing.T) {
+	union := avro.MustParse(`["null","int","long"]`)
+	i, i8, i16, i32, i64 := 7, int8(-3), int16(300), int32(1<<30), int64(7)
+	u8, u16, u32 := uint8(200), uint16(60000), uint32(4_000_000_000)
+	count, wide, small := fixCount(7), fixWide(7), fixSmall(9)
+	ip := &i
+	for _, tc := range []struct {
+		name string
+		v    any
+		want []byte
+	}{
+		{"nil *int", (*int)(nil), longs(0)},
+		{"*int", &i, longs(1, 7)},
+		{"*int8", &i8, longs(1, -3)},
+		{"*int16", &i16, longs(1, 300)},
+		{"*int32", &i32, longs(1, 1<<30)},
+		{"*int64", &i64, longs(2, 7)},
+		{"*uint8", &u8, longs(1, 200)},
+		{"*uint16", &u16, longs(1, 60000)},
+		{"*uint32", &u32, longs(2, 4_000_000_000)},
+		{"uint16", u16, longs(1, 60000)},
+		{"*named int", &count, longs(1, 7)},
+		{"named int", count, longs(1, 7)},
+		{"*named int64", &wide, longs(2, 7)},
+		{"named uint16", small, longs(1, 9)},
+		{"**int", &ip, longs(1, 7)},
+		{"nil **int", (**int)(nil), longs(0)},
+		{"**int to nil", new(*int), longs(0)},
+	} {
+		got, err := avro.Marshal(union, tc.v)
+		if assert.NoError(t, err, tc.name) {
+			assert.Equal(t, tc.want, got, tc.name)
+		}
+	}
+
+	if strconv.IntSize == 64 {
+		wide64 := int64(5_000_000_000)
+		wideInt := int(wide64)
+		wideCount := fixCount(wideInt)
+		for name, v := range map[string]any{"*int": &wideInt, "*named int": &wideCount, "named int": wideCount} {
+			got, err := avro.Marshal(union, v)
+			if assert.NoError(t, err, "%s past 32 bits", name) {
+				assert.Equal(t, longs(2, 5_000_000_000), got, "%s past 32 bits", name)
+			}
+		}
+	}
+
+	// In a record field, and held by an any.
+	rec := avro.MustParse(`{"type":"record","name":"fixes.PtrUnion","fields":[{"name":"v","type":["null","int","long"]}]}`)
+	type withPtr struct {
+		V *int `avro:"v"`
+	}
+	got, err := avro.Marshal(rec, withPtr{V: &i})
+	require.NoError(t, err)
+	assert.Equal(t, longs(1, 7), got)
+	got, err = avro.Marshal(rec, withPtr{})
+	require.NoError(t, err)
+	assert.Equal(t, longs(0), got)
+	got, err = avro.Marshal(rec, map[string]any{"v": &i})
+	require.NoError(t, err)
+	assert.Equal(t, longs(1, 7), got)
+
+	// Without a null branch a nil pointer has nowhere to go; Go's uint and
+	// uint64 have no Avro integer, as outside a union.
+	noNull := avro.MustParse(`["int","long"]`)
+	got, err = avro.Marshal(noNull, &i)
+	require.NoError(t, err)
+	assert.Equal(t, longs(0, 7), got)
+	_, err = avro.Marshal(noNull, (*int)(nil))
+	assert.Error(t, err, "nil under a union without null")
+	got, err = avro.Marshal(avro.MustParse(`["int","null","long"]`), (*int)(nil))
+	require.NoError(t, err)
+	assert.Equal(t, longs(1), got, "nil under a union whose null is second")
+	u, u64 := uint(1), uint64(1)
+	_, err = avro.Marshal(union, &u)
+	assert.Error(t, err, "*uint")
+	_, err = avro.Marshal(union, &u64)
+	assert.Error(t, err, "*uint64")
 }

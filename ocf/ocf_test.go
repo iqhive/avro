@@ -457,7 +457,8 @@ func TestDecoder_WithZStandardOptions(t *testing.T) {
 
 	dec.HasNext()
 
-	assert.ErrorContains(t, dec.Error(), "decoder: invalid block", "trailing byte in file should cause error before hitting zstd decoder")
+	// The trailing byte starts a block that the file cuts short.
+	assert.ErrorIs(t, dec.Error(), io.ErrUnexpectedEOF, "trailing byte in file should cause error before hitting zstd decoder")
 }
 
 func TestDecoder_DecodeAvroError(t *testing.T) {

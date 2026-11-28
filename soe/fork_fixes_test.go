@@ -193,3 +193,41 @@ func TestFix_DecodeAcceptsJavasFingerprint(t *testing.T) {
 		})
 	}
 }
+
+// Java's SchemaNormalization writes an error record's type as "record" in the
+// Parsing Canonical Form (its Schema.Type has no ERROR), but the form here
+// wrote "error", so Java's bodies for a schema that is, or holds, an error
+// record were refused. The Java fingerprint below is what Avro 1.12.0's
+// SchemaNormalization.parsingFingerprint64 gives for the schema, little-endian.
+func TestFix_DecodeAcceptsJavasFingerprintOfAnErrorRecord(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"error","name":"Err","fields":[{"name":"msg","type":"string"}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	java := []byte{0x82, 0x24, 0x05, 0x5e, 0x26, 0x36, 0x58, 0x59}
+	require.Equal(t, java, specFingerprint(`{"name":"Err","type":"record","fields":[{"name":"msg","type":"string"}]}`))
+
+	codec, err := soe.NewCodec(schema)
+	require.NoError(t, err)
+	data, err := codec.Encode(map[string]any{"msg": "hi"})
+	require.NoError(t, err)
+	body := withFingerprint(data, java)
+	var got map[string]any
+	require.NoError(t, codec.Decode(body, &got), "a body with Java's fingerprint")
+	assert.Equal(t, map[string]any{"msg": "hi"}, got)
+
+	store := resolvers.NewMemorySchemaStore()
+	require.NoError(t, store.AddSchema(schema))
+	_, err = store.GetSchema(context.Background(), java)
+	require.NoError(t, err, "the memory schema store, by Java's fingerprint")
+
+	// An error record inside another schema is written the same way.
+	outer, err := avro.ParseWithCache(`{"type":"record","name":"Outer","fields":[
+		{"name":"e","type":["null",{"type":"error","name":"Err","fields":[{"name":"msg","type":"string"}]}]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	codec, err = soe.NewCodec(outer)
+	require.NoError(t, err)
+	data, err = codec.Encode(map[string]any{"e": map[string]any{"Err": map[string]any{"msg": "hi"}}})
+	require.NoError(t, err)
+	javaOuter := specFingerprint(`{"name":"Outer","type":"record","fields":[{"name":"e","type":["null",` +
+		`{"name":"Err","type":"record","fields":[{"name":"msg","type":"string"}]}]}]}`)
+	assert.NoError(t, codec.Decode(withFingerprint(data, javaOuter), new(map[string]any)), "a nested error record")
+}
