@@ -1801,6 +1801,17 @@ func defaultJSONInteger(value json.Number, allowFraction bool) (*big.Int, bool) 
 		return big.NewInt(i), true
 	}
 
+	// A decimal is read exactly, and never through float64 first:
+	// strconv.ParseFloat stops reading digits long before the end of a long
+	// mantissa, so "0." followed by a million zeros and "1e1000001", which
+	// is 1, read as 0.
+	if i, whole, isDecimal, ok := decimalInt64(value.String()); isDecimal {
+		if !ok || !allowFraction && (!whole || i < math.MinInt32 || i > math.MaxInt32) {
+			return nil, false
+		}
+		return big.NewInt(i), true
+	}
+
 	f, err := value.Float64()
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return nil, false
@@ -1822,13 +1833,6 @@ func defaultJSONInteger(value json.Number, allowFraction bool) (*big.Int, bool) 
 	}
 	if allowFraction && (f < float64(math.MinInt64) || f > float64(math.MaxInt64)) {
 		return nil, false
-	}
-
-	if i, whole, isDecimal, ok := decimalInt64(value.String()); isDecimal {
-		if !ok || !allowFraction && !whole {
-			return nil, false
-		}
-		return big.NewInt(i), true
 	}
 
 	// Only a json.Number built in Go can be in another syntax, such as a

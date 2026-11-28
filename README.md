@@ -47,6 +47,7 @@ Fixed in iqhive/avro (each has a regression test, most in `fork_fixes_test.go`):
   - Appending to a decoded `[]byte` overwrote the values decoded after it.
   - Pre-1970 dates with a time of day were a day late, negative decimals rounded away from zero, and fixed decimals accepted a precision their size cannot hold.
   - Defaults that failed to decode were dropped, and numeric defaults went through float64, which corrupted large longs.
+  - An `int` or `long` default with a long mantissa, such as `0.` and a million zeros then `1e1000001`, was read as 0, since float64 parsing stops reading digits early.
   - Codecs were cached without regard to field defaults, aliases or enum defaults, so schemas differing only there shared the wrong codec.
   - `Decoder.Decode` returned `io.EOF` when its reader failed between values, and an OCF block with fewer records than it claimed read as the end of the file.
   - `gen` and `avrogen` merged records or enums sharing a short name across namespaces; they now fail.
