@@ -1598,6 +1598,50 @@ func TestFix_LongNumericDefaultsParseInLinearTime(t *testing.T) {
 	}
 }
 
+// An int or long default was checked against strconv.ParseFloat's reading
+// before the exact one, and ParseFloat stops reading digits a long way before
+// the end of a long mantissa: "0." followed by a million zeros and "1e1000001"
+// is exactly 1, and ParseFloat reads it as 0, so the int default was refused
+// and the long default became 0. Go 1.26's ParseFloat reads "-12", 5000 zeros
+// and "e-5000" as -0 as well.
+func TestFix_LongNumericDefaultsAreReadExactly(t *testing.T) {
+	zeros := strings.Repeat("0", 1_000_000)
+	tiny := "0." + zeros
+	parse := func(typ, def string) (any, error) {
+		s, err := avro.ParseWithCache(`{"type":"record","name":"R","fields":[
+			{"name":"n","type":"`+typ+`","default":`+def+`}]}`, "", &avro.SchemaCache{})
+		if err != nil {
+			return nil, err
+		}
+		return s.(*avro.RecordSchema).Fields()[0].Default(), nil
+	}
+
+	for _, tc := range []struct {
+		typ, def string
+		want     any
+	}{
+		{"int", tiny + "1e1000001", 1},
+		{"long", tiny + "1e1000001", int64(1)},
+		{"long", tiny + "15e1000001", int64(1)},
+		{"long", "-" + tiny + "7e1000002", int64(-70)},
+		{"int", "-12" + zeros[:5000] + "e-5000", -12},
+		{"long", "-12" + zeros[:5000] + "e-5000", int64(-12)},
+	} {
+		got, err := parse(tc.typ, tc.def)
+		require.NoError(t, err, "%s default %.30s...%s", tc.typ, tc.def, tc.def[len(tc.def)-10:])
+		assert.Equal(t, tc.want, got, "%s default %.30s...%s", tc.typ, tc.def, tc.def[len(tc.def)-10:])
+	}
+
+	for _, tc := range []struct{ typ, def string }{
+		{"int", tiny + "1e1000011"},
+		{"int", tiny + "15e1000001"},
+		{"long", tiny + "1e1000020"},
+	} {
+		_, err := parse(tc.typ, tc.def)
+		assert.Error(t, err, "%s default %.30s...%s", tc.typ, tc.def, tc.def[len(tc.def)-10:])
+	}
+}
+
 // dataThenError returns all its data together with err from one Read, as
 // io.Reader allows, and io.EOF from then on, as net/http's response body does
 // after a Content-Length body ends early.
