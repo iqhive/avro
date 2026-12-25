@@ -136,11 +136,10 @@ func TestFix_DecoderReportsTruncationOutsideBlockData(t *testing.T) {
 	}
 }
 
-// ocf.NewDecoder parses a file's header schema into avro.DefaultSchemaCache,
-// so a file from anyone could name the application's types without defining
-// them, and parsing it rewrote the application's schemas: its String no
-// longer defined the types it names, and the writes raced with the
-// application's own use of them.
+// A decoder that shares avro.DefaultSchemaCache, as every decoder did, lets a
+// file name the application's types without defining them, and parsing it
+// rewrote the application's schemas: its String no longer defined the types it
+// names, and the writes raced with the application's own use of them.
 func TestFix_OpeningAFileLeavesTheApplicationsSchemasAlone(t *testing.T) {
 	x := avro.MustParse(`{"type":"record","name":"X","namespace":"ocffix.app","fields":[
 		{"name":"y","type":{"type":"record","name":"Y","fields":[{"name":"a","type":"int"}]}}]}`)
@@ -156,7 +155,7 @@ func TestFix_OpeningAFileLeavesTheApplicationsSchemasAlone(t *testing.T) {
 	}
 	file, err := avro.Marshal(ocf.HeaderSchema, header)
 	require.NoError(t, err)
-	_, err = ocf.NewDecoder(bytes.NewReader(file))
+	_, err = ocf.NewDecoder(bytes.NewReader(file), ocf.WithDecoderSchemaCache(avro.DefaultSchemaCache))
 	require.NoError(t, err)
 	assert.Equal(t, before, x.String())
 }

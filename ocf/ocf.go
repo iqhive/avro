@@ -16,6 +16,7 @@ import (
 	"os"
 
 	"github.com/iqhive/avro/v2"
+	"github.com/iqhive/avro/v2/internal/schemax"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -55,7 +56,8 @@ type Header struct {
 }
 
 type decoderConfig struct {
-	DecoderConfig             avro.API
+	DecoderConfig avro.API
+	// SchemaCache is nil for a cache of the decoder's own.
 	SchemaCache               *avro.SchemaCache
 	CodecOptions              codecOptions
 	MaxBlockBytes             int
@@ -73,7 +75,12 @@ func WithDecoderConfig(wCfg avro.API) DecoderFunc {
 }
 
 // WithDecoderSchemaCache sets the schema cache for the decoder.
-// If not specified, defaults to avro.DefaultSchemaCache.
+//
+// If not specified, the decoder parses the file's schema in a cache of its own,
+// so that the file neither replaces the types that the application has parsed
+// nor uses them. Set avro.DefaultSchemaCache to share types with avro.Parse,
+// for files that are trusted to define them. A file that NewDecoder refuses
+// leaves nothing in the cache.
 func WithDecoderSchemaCache(cache *avro.SchemaCache) DecoderFunc {
 	return func(cfg *decoderConfig) {
 		cfg.SchemaCache = cache
@@ -172,7 +179,6 @@ func takesNoBytes(schema avro.Schema, seen map[*avro.RecordSchema]bool) bool {
 func NewDecoder(r io.Reader, opts ...DecoderFunc) (*Decoder, error) {
 	cfg := decoderConfig{
 		DecoderConfig: avro.DefaultConfig,
-		SchemaCache:   avro.DefaultSchemaCache,
 		CodecOptions: codecOptions{
 			DeflateCompressionLevel: flate.DefaultCompression,
 		},
@@ -185,7 +191,7 @@ func NewDecoder(r io.Reader, opts ...DecoderFunc) (*Decoder, error) {
 
 	reader := avro.NewReader(r, 0, avro.WithReaderConfig(cfg.DecoderConfig))
 
-	h, err := readHeader(reader, cfg.SchemaCache, cfg.CodecOptions)
+	h, err := readHeader(reader, cfg.SchemaCache, cfg.CodecOptions, false)
 	if err != nil {
 		return nil, fmt.Errorf("decoder: %w", err)
 	}
@@ -407,13 +413,14 @@ func readBounded(r *avro.Reader, size int) ([]byte, error) {
 }
 
 type encoderConfig struct {
-	BlockLength     int
-	BlockSize       int
-	CodecName       CodecName
-	CodecOptions    codecOptions
-	Metadata        map[string][]byte
-	Sync            [16]byte
-	EncodingConfig  avro.API
+	BlockLength    int
+	BlockSize      int
+	CodecName      CodecName
+	CodecOptions   codecOptions
+	Metadata       map[string][]byte
+	Sync           [16]byte
+	EncodingConfig avro.API
+	// SchemaCache is nil for the default of each schema that is parsed.
 	SchemaCache     *avro.SchemaCache
 	SchemaMarshaler func(avro.Schema) ([]byte, error)
 }
@@ -484,7 +491,10 @@ func WithMetadataKeyVal(key string, val []byte) EncoderFunc {
 }
 
 // WithEncoderSchemaCache sets the schema cache for the encoder.
-// If not specified, defaults to avro.DefaultSchemaCache.
+//
+// If not specified, the schema given to NewEncoder is parsed in
+// avro.DefaultSchemaCache, and that of an existing file to append to in a cache
+// of its own, as WithDecoderSchemaCache describes.
 func WithEncoderSchemaCache(cache *avro.SchemaCache) EncoderFunc {
 	return func(cfg *encoderConfig) {
 		cfg.SchemaCache = cache
@@ -539,7 +549,11 @@ type Encoder struct {
 // existing schema.
 func NewEncoder(s string, w io.Writer, opts ...EncoderFunc) (*Encoder, error) {
 	cfg := computeEncoderConfig(opts)
-	schema, err := avro.ParseWithCache(s, "", cfg.SchemaCache)
+	cache := cfg.SchemaCache
+	if cache == nil {
+		cache = avro.DefaultSchemaCache
+	}
+	schema, err := avro.ParseWithCache(s, "", cache)
 	if err != nil {
 		return nil, err
 	}
@@ -547,6 +561,10 @@ func NewEncoder(s string, w io.Writer, opts ...EncoderFunc) (*Encoder, error) {
 }
 
 // NewEncoderWithSchema returns a new encoder that writes to w using schema s.
+//
+// The file's header defines every type that the schema names, those too that
+// the schema, taken from a cache or out of another schema, does not define
+// itself.
 //
 // If the writer is an existing ocf file, it will append data using the
 // existing schema.
@@ -566,11 +584,8 @@ func newEncoder(schema avro.Schema, w io.Writer, cfg encoderConfig) (*Encoder, e
 
 		if info.Size() > 0 {
 			reader := avro.NewReader(file, 0, avro.WithReaderConfig(cfg.EncodingConfig))
-			h, err := readHeader(reader, cfg.SchemaCache, cfg.CodecOptions)
+			h, err := readHeader(reader, cfg.SchemaCache, cfg.CodecOptions, true)
 			if err != nil {
-				return nil, err
-			}
-			if err = skipToEnd(reader, h.Sync); err != nil {
 				return nil, err
 			}
 
@@ -595,6 +610,10 @@ func newEncoder(schema avro.Schema, w io.Writer, cfg encoderConfig) (*Encoder, e
 		}
 	}
 
+	schema, err := schemax.Complete(schema, &avro.SchemaCache{})
+	if err != nil {
+		return nil, fmt.Errorf("the header has to define each type that the schema names, once: %w", err)
+	}
 	schemaJSON, err := cfg.SchemaMarshaler(schema)
 	if err != nil {
 		return nil, err
@@ -617,8 +636,7 @@ func newEncoder(schema avro.Schema, w io.Writer, cfg encoderConfig) (*Encoder, e
 	}
 
 	writer := avro.NewWriter(w, 0, avro.WithWriterConfig(cfg.EncodingConfig))
-	writer.WriteVal(HeaderSchema, header)
-	if err = writer.Flush(); err != nil {
+	if err = writeHeader(writer, header); err != nil {
 		return nil, err
 	}
 
@@ -646,7 +664,6 @@ func computeEncoderConfig(opts []EncoderFunc) encoderConfig {
 		},
 		Metadata:        map[string][]byte{},
 		EncodingConfig:  avro.DefaultConfig,
-		SchemaCache:     avro.DefaultSchemaCache,
 		SchemaMarshaler: DefaultSchemaMarshaler,
 	}
 	for _, opt := range opts {
@@ -737,8 +754,7 @@ func (e *Encoder) Reset(w io.Writer) error {
 
 	// Reset writer to new output and write header.
 	e.writer.Reset(w)
-	e.writer.WriteVal(HeaderSchema, e.header)
-	if err := e.writer.Flush(); err != nil {
+	if err := writeHeader(e.writer, e.header); err != nil {
 		return err
 	}
 
@@ -772,19 +788,41 @@ type ocfHeader struct {
 	Sync   [16]byte
 }
 
-func readHeader(reader *avro.Reader, schemaCache *avro.SchemaCache, codecOpts codecOptions) (*ocfHeader, error) {
+// writeHeader writes h a field at a time. As a struct it would depend on the
+// config that writer has for the records: its tags on their TagKey, and the
+// level it adds around its map on their MaxDepth.
+func writeHeader(writer *avro.Writer, h Header) error {
+	fields := HeaderSchema.(*avro.RecordSchema).Fields()
+	writer.WriteVal(fields[0].Type(), h.Magic)
+	writer.WriteVal(fields[1].Type(), h.Meta)
+	writer.WriteVal(fields[2].Type(), h.Sync)
+	return writer.Flush()
+}
+
+// readHeader reads the header of a file, and the file's blocks too when it is
+// being appended to. It parses the schema last, so that a file refused for
+// anything else puts none of its types in schemaCache, which is nil for a cache
+// of the file's own.
+func readHeader(
+	reader *avro.Reader,
+	schemaCache *avro.SchemaCache,
+	codecOpts codecOptions,
+	appending bool,
+) (*ocfHeader, error) {
+	// A field at a time, for the reason that writeHeader gives.
 	var h Header
-	reader.ReadVal(HeaderSchema, &h)
-	if reader.Error != nil {
-		return nil, fmt.Errorf("unexpected error: %w", reader.Error)
+	fields := HeaderSchema.(*avro.RecordSchema).Fields()
+	for i, field := range []struct {
+		name  string
+		value any
+	}{{"Magic", &h.Magic}, {"Meta", &h.Meta}, {"Sync", &h.Sync}} {
+		if reader.ReadVal(fields[i].Type(), field.value); reader.Error != nil {
+			return nil, fmt.Errorf("unexpected error: %s: %w", field.name, reader.Error)
+		}
 	}
 
 	if h.Magic != magicBytes {
 		return nil, errors.New("invalid avro file")
-	}
-	schema, err := avro.ParseBytesWithCache(h.Meta[schemaKey], "", schemaCache)
-	if err != nil {
-		return nil, err
 	}
 
 	codec, err := resolveCodec(CodecName(h.Meta[codecKey]), codecOpts)
@@ -792,12 +830,37 @@ func readHeader(reader *avro.Reader, schemaCache *avro.SchemaCache, codecOpts co
 		return nil, err
 	}
 
-	return &ocfHeader{
-		Schema: schema,
-		Codec:  codec,
-		Meta:   h.Meta,
-		Sync:   h.Sync,
-	}, nil
+	header := &ocfHeader{Codec: codec, Meta: h.Meta, Sync: h.Sync}
+	if err := header.readSchema(reader, schemaCache, appending); err != nil {
+		return nil, err
+	}
+	return header, nil
+}
+
+// readSchema does what is left of readHeader once h has the rest. It closes the
+// codec of a file that it refuses.
+func (h *ocfHeader) readSchema(reader *avro.Reader, cache *avro.SchemaCache, appending bool) (err error) {
+	defer func() {
+		if c, ok := h.Codec.(io.Closer); ok && err != nil {
+			_ = c.Close()
+		}
+	}()
+
+	option := "WithDecoderSchemaCache"
+	if appending {
+		option = "WithEncoderSchemaCache"
+		if err := skipToEnd(reader, h.Sync); err != nil {
+			return err
+		}
+	}
+	if cache == nil {
+		cache = &avro.SchemaCache{}
+	}
+	h.Schema, err = avro.ParseBytesWithCache(h.Meta[schemaKey], "", cache)
+	if err != nil {
+		return fmt.Errorf("%w (a type that the file names and does not define has to be in the cache of ocf.%s)", err, option)
+	}
+	return nil
 }
 
 func skipToEnd(reader *avro.Reader, sync [16]byte) error {

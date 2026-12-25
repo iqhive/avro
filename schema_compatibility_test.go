@@ -112,6 +112,14 @@ func TestSchemaCompatibility_Compatible(t *testing.T) {
 			wantErr: assert.Error,
 		},
 		{
+			name:   "Union Reader With A Type Of The Name That Does Not Fit",
+			reader: `["null", {"type":"record", "name":"test", "fields":[{"name": "a", "type": "string"}]}]`,
+			writer: `{"type":"record", "name":"test", "fields":[{"name": "a", "type": "int"}]}`,
+			wantErr: func(t assert.TestingT, err error, _ ...any) bool {
+				return assert.EqualError(t, err, "reader union lacking writer schema record")
+			},
+		},
+		{
 			name:    "Union Reader Not Union",
 			reader:  `"int"`,
 			writer:  `["int"]`,
@@ -335,6 +343,23 @@ func TestSchemaCompatibility_CompatibleDoesNotCacheDefaultSemanticsAcrossOperati
 		require.Error(t, sc.Compatible(withoutDefault, writer))
 		assert.NoError(t, sc.Compatible(withDefault, writer))
 	})
+}
+
+// taggedSchema is a named schema of a program's own, of a type that Go cannot
+// use as a map key.
+type taggedSchema struct {
+	avro.NamedSchema
+	tags []string
+}
+
+func TestSchemaCompatibility_CompatibleTakesASchemaThatIsNoMapKey(t *testing.T) {
+	enum := avro.MustParse(`{"type":"enum","name":"test.enum","symbols":["A"]}`)
+	tagged := taggedSchema{NamedSchema: enum.(avro.NamedSchema), tags: []string{"a"}}
+	fixed := avro.MustParse(`{"type":"fixed","name":"test.fixed","size":4}`)
+	sc := avro.NewSchemaCompatibility()
+
+	assert.ErrorContains(t, sc.Compatible(tagged, fixed), "reader schema enum not compatible with writer schema fixed")
+	assert.ErrorContains(t, sc.Compatible(fixed, tagged), "reader schema fixed not compatible with writer schema enum")
 }
 
 type compatibilityGatedSchema struct {
@@ -1118,6 +1143,48 @@ func TestSchemaCompatibility_ResolveWithFieldMissingInWriterAndReaderStruct(t *t
 	assert.NoError(t, err)
 
 	assert.Equal(t, want, result)
+}
+
+// Records of the writer that lack a field of the reader's share the one that is
+// set to its default, also where the Go types differ.
+func TestSchemaCompatibility_ResolveWithFieldMissingInSeveralRecords(t *testing.T) {
+	parse := func(a, b, c string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[
+			{"name":"a","type":`+a+`},{"name":"b","type":`+b+`},{"name":"c","type":["null",`+c+`]}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	written := func(namespace string) string {
+		return `{"type":"record","name":"Money","namespace":"` + namespace + `","fields":[{"name":"amount","type":"int"}]}`
+	}
+	w := parse(written("one"), written("two"), `"one.Money"`)
+	r := parse(`{"type":"record","name":"Money","fields":[{"name":"amount","type":"int"},{"name":"scale","type":"int","default":2}]}`, `"Money"`, `"Money"`)
+	money := func(n int) map[string]any { return map[string]any{"amount": n} }
+	b, err := avro.Marshal(w, map[string]any{"a": money(1), "b": money(2), "c": map[string]any{"one.Money": money(3)}})
+	require.NoError(t, err)
+	schema, err := avro.NewSchemaCompatibility().Resolve(r, w)
+	require.NoError(t, err)
+	scale := func(field int) *avro.Field {
+		return schema.(*avro.RecordSchema).Fields()[field].Type().(*avro.RecordSchema).Fields()[1]
+	}
+	assert.Same(t, scale(0), scale(1))
+
+	type numbers struct {
+		Amount int `avro:"amount"`
+		Scale  int `avro:"scale"`
+	}
+	type anything struct {
+		Amount any `avro:"amount"`
+		Scale  any `avro:"scale"`
+	}
+	type whole struct {
+		A numbers        `avro:"a"`
+		B anything       `avro:"b"`
+		C map[string]any `avro:"c"`
+	}
+	var got whole
+	require.NoError(t, avro.Config{}.Freeze().Unmarshal(schema, b, &got))
+	assert.Equal(t, whole{numbers{1, 2}, anything{2, 2}, map[string]any{"Money": map[string]any{"amount": 3, "scale": 2}}}, got)
 }
 
 func TestSchemaCompatibility_ResolveUnionPreservesWriterBranchPositions(t *testing.T) {

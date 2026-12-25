@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/modern-go/reflect2"
@@ -146,15 +147,35 @@ func (d *mapUnionDecoder) Decode(ptr unsafe.Pointer, r *Reader) {
 }
 
 func encoderOfMapUnion(e *encoderContext, union *UnionSchema, _ reflect2.Type) ValEncoder {
-	return &mapUnionEncoder{
-		cfg:    e.cfg,
+	encoder := &mapUnionEncoder{
 		schema: union,
+		values: valueEncoders{context: e},
 	}
+	if len(union.types) > fewNames {
+		encoder.places = make(map[string]int, len(union.types))
+		for i, schema := range slices.Backward(union.types) {
+			encoder.places[schemaTypeName(schema)] = i
+		}
+	}
+	return encoder
 }
 
 type mapUnionEncoder struct {
-	cfg    *frozenConfig
 	schema *UnionSchema
+	// places holds the index of each type, the first of its name, if there are
+	// too many to look through them for each value.
+	places map[string]int
+	values valueEncoders
+}
+
+func (e *mapUnionEncoder) branch(name string) (Schema, int) {
+	if e.places == nil {
+		return e.schema.types.Get(name)
+	}
+	if i, ok := e.places[name]; ok {
+		return e.schema.types[i], i
+	}
+	return nil, -1
 }
 
 func (e *mapUnionEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
@@ -173,7 +194,7 @@ func (e *mapUnionEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
 		break
 	}
 
-	schema, pos := e.schema.Types().Get(name)
+	schema, pos := e.branch(name)
 	if schema == nil {
 		w.Error = fmt.Errorf("avro: unknown union type %s", name)
 		return
@@ -204,14 +225,7 @@ func (e *mapUnionEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
 		return
 	}
 
-	elemType := reflect2.TypeOf(val)
-	elemPtr := reflect2.PtrOf(val)
-
-	encoder := encoderOfType(newEncoderContext(e.cfg), schema, elemType)
-	if elemType.LikePtr() {
-		encoder = &onePtrEncoder{encoder}
-	}
-	encoder.Encode(elemPtr, w)
+	e.values.encode(schema, pos, val, w)
 }
 
 func decoderOfNullableUnion(d *decoderContext, schema Schema, typ reflect2.Type) ValDecoder {
@@ -487,11 +501,20 @@ func decoderOfResolvedUnion(d *decoderContext, schema Schema, _ reflect2.Type) (
 		types[i] = typ
 	}
 
+	unresolved := make([]unresolvedBranch, len(union.Types()))
+	for i, schema := range union.Types() {
+		if schema.Type() == Null || i < len(decoders) && decoders[i] != nil {
+			continue
+		}
+		unresolved[i] = unresolvedBranch{name: schemaTypeName(schema), decoder: d.onFirstUse(schema)}
+	}
+
 	return &unionResolvedDecoder{
-		cfg:      d.cfg,
-		schema:   union,
-		types:    types,
-		decoders: decoders,
+		cfg:        d.cfg,
+		schema:     union,
+		types:      types,
+		decoders:   decoders,
+		unresolved: unresolved,
 	}, nil
 }
 
@@ -500,6 +523,17 @@ type unionResolvedDecoder struct {
 	schema   *UnionSchema
 	types    []reflect2.Type
 	decoders []ValDecoder
+	// unresolved holds the branches that have no decoder in decoders.
+	unresolved []unresolvedBranch
+}
+
+// unresolvedBranch decodes a branch with no registered Go type, as a map with
+// the value under the name of its type. A union can have many branches of which
+// the data uses few, so it builds its decoder when it first needs that. So too
+// the Go type: Go never frees the array types that fixed types are read into.
+type unresolvedBranch struct {
+	name    string
+	decoder func() genericDecoder
 }
 
 func (d *unionResolvedDecoder) Decode(ptr unsafe.Pointer, r *Reader) {
@@ -530,16 +564,12 @@ func (d *unionResolvedDecoder) Decode(ptr unsafe.Pointer, r *Reader) {
 		}
 
 		// We cannot resolve this, set it to the map type
-		name := schemaTypeName(schema)
-		obj := map[string]any{}
-		vTyp, err := genericReceiver(schema)
-		if err != nil {
-			r.ReportError("Union", err.Error())
+		branch := d.unresolved[i].decoder()
+		if branch.err != nil {
+			r.ReportError("Union", branch.err.Error())
 			return
 		}
-		obj[name] = genericDecode(vTyp, decoderOfType(newDecoderContext(d.cfg), schema, vTyp), r)
-
-		*pObj = obj
+		*pObj = map[string]any{d.unresolved[i].name: genericDecode(branch.typ, branch.dec, r)}
 		return
 	}
 
@@ -661,7 +691,7 @@ func encoderOfResolverUnion(e *encoderContext, schema Schema, typ reflect2.Type)
 
 	names, err := e.cfg.resolver.Name(typ)
 	if err != nil {
-		if pointsToInteger(typ) {
+		if pointsToIntegerOrTime(typ) {
 			return encoderOfPtrUnion(e, union, typ)
 		}
 		if names = integerUnionNames(typ.Kind()); names == nil {
@@ -685,6 +715,9 @@ func encoderOfResolverUnion(e *encoderContext, schema Schema, typ reflect2.Type)
 	}
 
 	encoder := encoderOfType(e, schema, typ)
+	if _, ok := encoder.(timestampEncoder); ok {
+		return encoderOfTimeUnion(e, union, typ, names)
+	}
 
 	if schema.Type() == Int && typ.Kind() == reflect.Int && slices.Contains(names, string(Long)) {
 		if long, longPos := union.Types().Get(string(Long)); long != nil {
@@ -720,9 +753,9 @@ func integerUnionNames(kind reflect.Kind) []string {
 	}
 }
 
-// pointsToInteger reports whether typ is a pointer, or a pointer to pointers,
-// to an integer type.
-func pointsToInteger(typ reflect2.Type) bool {
+// pointsToIntegerOrTime reports whether typ is a pointer, or a pointer to
+// pointers, to an integer type or to time.Time.
+func pointsToIntegerOrTime(typ reflect2.Type) bool {
 	if typ.Kind() != reflect.Pointer || pointsToItself(typ) {
 		return false
 	}
@@ -734,13 +767,13 @@ func pointsToInteger(typ reflect2.Type) bool {
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return true
 	default:
-		return false
+		return typ.Type1() == timeType
 	}
 }
 
-// encoderOfPtrUnion is for a pointer to an integer, such as a *int, which the
-// resolver does not know: nil goes in the union's null branch, and the value
-// it points to goes where that value's own type goes.
+// encoderOfPtrUnion is for a pointer to an integer or to a time.Time, such as
+// a *int, which the resolver does not know: nil goes in the union's null
+// branch, and the value it points to goes where that value's own type goes.
 func encoderOfPtrUnion(e *encoderContext, union *UnionSchema, typ reflect2.Type) ValEncoder {
 	encoder := createEncoderOfUnion(e, union, typ.(*reflect2.UnsafePtrType).Elem())
 	if _, failed := encoder.(*errorEncoder); failed {
@@ -787,6 +820,54 @@ func (e *unionIntOrLongEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
 	}
 	w.WriteInt(int32(e.longPos))
 	e.longEncoder.Encode(ptr, w)
+}
+
+// timestampEncoder is an encoder of a time.Time for a type that cannot hold
+// every one.
+type timestampEncoder interface {
+	ValEncoder
+	// holds reports whether t is in the range of the type.
+	holds(t time.Time) bool
+}
+
+// encoderOfTimeUnion is for a time.Time under a union in which the first type
+// of names is a timestamp. The value goes to the first that can hold it.
+func encoderOfTimeUnion(e *encoderContext, union *UnionSchema, typ reflect2.Type, names []string) ValEncoder {
+	encoder := &unionTimeEncoder{}
+	for _, name := range names {
+		schema, pos := union.Types().Get(name)
+		if schema == nil {
+			continue
+		}
+		branch := unionResolverEncoder{pos: pos, encoder: encoderOfType(e, schema, typ)}
+		encoder.branches = append(encoder.branches, branch)
+		if _, ok := branch.encoder.(timestampEncoder); !ok {
+			break
+		}
+	}
+	if len(encoder.branches) == 1 {
+		return &encoder.branches[0]
+	}
+	return encoder
+}
+
+// unionTimeEncoder writes a time.Time in the first of its branches that can
+// hold it. The last one, before which all are timestamps, takes a value that
+// none of the others can hold, and reports one that it cannot hold either.
+type unionTimeEncoder struct {
+	branches []unionResolverEncoder
+}
+
+func (e *unionTimeEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
+	t := *(*time.Time)(ptr)
+	last := len(e.branches) - 1
+	for i := range last {
+		if e.branches[i].encoder.(timestampEncoder).holds(t) {
+			e.branches[i].Encode(ptr, w)
+			return
+		}
+	}
+	e.branches[last].Encode(ptr, w)
 }
 
 type unionResolverEncoder struct {

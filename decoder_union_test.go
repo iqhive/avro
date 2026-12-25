@@ -2,7 +2,12 @@ package avro_test
 
 import (
 	"bytes"
+	"fmt"
 	"math/big"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1029,6 +1034,88 @@ func TestDecoder_UnionInterfaceWithUUID(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "f36e589a-3a52-492b-b95c-dad345e8d2ac", got)
+}
+
+// Without caching, each value builds its decoder again, so that must not build
+// branches that the value does not hold.
+func TestDecoder_UnionInterfaceBuildsOnlyTheBranchItReads(t *testing.T) {
+	union := func(branches int) avro.Schema {
+		var sb strings.Builder
+		sb.WriteString(`["null"`)
+		for i := range branches {
+			fmt.Fprintf(&sb, `,{"type":"record","name":"test%d","fields":[{"name":"a","type":{"type":"array","items":"int"}},{"name":"b","type":"string"}]}`, i)
+		}
+		sb.WriteString(`]`)
+		schema, err := avro.ParseWithCache(sb.String(), "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	api := avro.Config{DisableCaching: true}.Freeze()
+	allocs := func(schema avro.Schema) float64 {
+		return testing.AllocsPerRun(10, func() {
+			var got any
+			require.NoError(t, api.Unmarshal(schema, []byte{0x02, 0x00, 0x02, 0x61}, &got))
+			require.Equal(t, map[string]any{"test0": map[string]any{"a": []any{}, "b": "a"}}, got)
+		})
+	}
+
+	// Each branch costs a few allocations for itself, and one that is built many.
+	const few = 6
+	assert.LessOrEqual(t, allocs(union(101))-allocs(union(1)), float64(100*few))
+}
+
+// unmadeSize is above the size of every array type that a test has made.
+var unmadeSize = 1_000_000
+
+// Go never frees the type of an array once it is made, and a schema can hold
+// thousands of fixed types that differ in size.
+func TestDecoder_UnionInterfaceMakesOnlyTheTypesItReads(t *testing.T) {
+	const sizes = 200
+	// making returns how many allocations it takes to make the types of the sizes
+	// from size on. The bytes would vary, because Go's own maps of types grow.
+	making := func(size int) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := range sizes {
+			reflect.ArrayOf(size+i, reflect.TypeFor[byte]())
+		}
+		runtime.ReadMemStats(&after)
+		return after.Mallocs - before.Mallocs
+	}
+	read, unmade := unmadeSize, unmadeSize+sizes
+	unmadeSize += 2 * sizes
+	var branches strings.Builder
+	for i := range sizes {
+		fmt.Fprintf(&branches, `,{"type":"fixed","name":"test%d","size":%d}`, i, read+i)
+	}
+	schema, err := avro.ParseWithCache(`["null","int"`+branches.String()+`]`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+
+	var got any
+	require.NoError(t, avro.Config{}.Freeze().Unmarshal(schema, []byte{0x02, 0x02}, &got))
+	require.Equal(t, map[string]any{"int": 1}, got)
+	assert.Greater(t, making(read), making(unmade)/2, "the types of the branches were made before")
+}
+
+func TestDecoder_UnionInterfaceConcurrentFirstUse(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"node","fields":[{"name":"next","type":["null","node",
+		{"type":"record","name":"leaf","fields":[{"name":"up","type":["null","node","leaf"]}]}]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	node := func(name string, next any) any { return map[string]any{name: map[string]any{"next": next}} }
+	leaf := map[string]any{"leaf": map[string]any{"up": node("node", nil)}}
+	want := map[string]any{"next": node("node", node("node", leaf))}
+	for range 20 {
+		api := avro.Config{}.Freeze()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				var got any
+				assert.NoError(t, api.Unmarshal(schema, []byte{0x02, 0x02, 0x04, 0x02, 0x00}, &got))
+				assert.Equal(t, want, got)
+			})
+		}
+		wg.Wait()
+	}
 }
 
 func TestDecoder_UnionInterfaceUnresolvableTypeWithError(t *testing.T) {

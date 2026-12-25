@@ -181,9 +181,8 @@ func (d *dereferencer) children(schema Schema, shared bool) (Schema, bool) {
 			return s, false
 		}
 		return &ArraySchema{
-			properties:         s.properties,
-			cacheFingerprinter: cacheFingerprinter{writerFingerprint: s.writerFingerprint},
-			items:              items,
+			properties: s.properties,
+			items:      items,
 		}, true
 	case *MapSchema:
 		values, changed := d.walk(s.values, shared)
@@ -195,9 +194,8 @@ func (d *dereferencer) children(schema Schema, shared bool) (Schema, bool) {
 			return s, false
 		}
 		return &MapSchema{
-			properties:         s.properties,
-			cacheFingerprinter: cacheFingerprinter{writerFingerprint: s.writerFingerprint},
-			values:             values,
+			properties: s.properties,
+			values:     values,
 		}, true
 	case *UnionSchema:
 		var types Schemas
@@ -217,10 +215,7 @@ func (d *dereferencer) children(schema Schema, shared bool) (Schema, bool) {
 		if types == nil {
 			return s, false
 		}
-		return &UnionSchema{
-			cacheFingerprinter: cacheFingerprinter{writerFingerprint: s.writerFingerprint},
-			types:              types,
-		}, true
+		return &UnionSchema{types: types}, true
 	default:
 		return schema, false
 	}
@@ -229,12 +224,11 @@ func (d *dereferencer) children(schema Schema, shared bool) (Schema, bool) {
 // withFields returns a copy of s with fields in place of its own.
 func (s *RecordSchema) withFields(fields []*Field) *RecordSchema {
 	return &RecordSchema{
-		name:               s.name,
-		properties:         s.properties,
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: s.writerFingerprint},
-		isError:            s.isError,
-		fields:             fields,
-		doc:                s.doc,
+		name:       s.name,
+		properties: s.properties,
+		isError:    s.isError,
+		fields:     fields,
+		doc:        s.doc,
 	}
 }
 
@@ -249,6 +243,7 @@ func (f *Field) withType(typ Schema) *Field {
 		typ:        typ,
 		hasDef:     f.hasDef,
 		def:        f.def,
+		defSize:    f.defSize,
 		order:      f.order,
 		action:     f.action,
 	}
@@ -263,25 +258,5 @@ func hasChildren(schema Schema) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-// schemaChildren returns the direct child schemas without modifying the schema.
-func schemaChildren(schema Schema) []Schema {
-	switch s := schema.(type) {
-	case *RecordSchema:
-		children := make([]Schema, 0, len(s.Fields()))
-		for _, f := range s.Fields() {
-			children = append(children, f.Type())
-		}
-		return children
-	case *ArraySchema:
-		return []Schema{s.Items()}
-	case *MapSchema:
-		return []Schema{s.Values()}
-	case *UnionSchema:
-		return s.Types()
-	default:
-		return nil
 	}
 }

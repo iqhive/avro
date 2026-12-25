@@ -1,6 +1,7 @@
 package avro
 
 import (
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -120,7 +121,7 @@ func TestIsValidDefault(t *testing.T) {
 				return &NullSchema{}
 			},
 			def:    nil,
-			want:   nullDefault,
+			want:   nil,
 			wantOk: true,
 		},
 		{
@@ -366,7 +367,7 @@ func TestIsValidDefault(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, ok := isValidDefault(test.schemaFn(), test.def)
+			got, ok := new(defaultCheck).valid(test.schemaFn(), test.def)
 
 			assert.Equal(t, test.wantOk, ok)
 			if ok {
@@ -374,12 +375,6 @@ func TestIsValidDefault(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestRecursionError_Error(t *testing.T) {
-	err := recursionError{}
-
-	assert.Equal(t, "", err.Error())
 }
 
 func TestSchema_FingerprintUsingCaches(t *testing.T) {
@@ -652,4 +647,23 @@ func TestEnumSchema_GetSymbol(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestField_WithTypeCopiesTheRest(t *testing.T) {
+	typ := NewPrimitiveSchema(Int, nil)
+	field, err := NewField("a", typ,
+		WithAliases([]string{"b"}), WithDoc("d"), WithDefault(1), WithOrder(Desc), WithProps(map[string]any{"p": 1}))
+	require.NoError(t, err)
+	field.action = FieldIgnore
+
+	fields := reflect.ValueOf(field).Elem()
+	for i := range fields.NumField() {
+		// A copy encodes the default again.
+		if name := fields.Type().Field(i).Name; name != "encodedDef" {
+			assert.False(t, fields.Field(i).IsZero(), "this test must set %s", name)
+		}
+	}
+	got := field.withType(NewPrimitiveSchema(Long, nil))
+	got.typ = typ
+	assert.Equal(t, field, got)
 }

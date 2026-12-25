@@ -62,9 +62,7 @@ func decoderOfStruct(d *decoderContext, schema Schema, typ reflect2.Type) ValDec
 
 	for _, field := range rec.Fields() {
 		if field.action == FieldIgnore {
-			fields = append(fields, &structFieldDecoder{
-				decoder: createSkipDecoder(field.Type()),
-			})
+			fields = appendSkip(fields, d, field)
 			continue
 		}
 
@@ -88,9 +86,7 @@ func decoderOfStruct(d *decoderContext, schema Schema, typ reflect2.Type) ValDec
 				continue
 			}
 
-			fields = append(fields, &structFieldDecoder{
-				decoder: createSkipDecoder(field.Type()),
-			})
+			fields = appendSkip(fields, d, field)
 			continue
 		}
 
@@ -105,14 +101,50 @@ func decoderOfStruct(d *decoderContext, schema Schema, typ reflect2.Type) ValDec
 			}
 		}
 
-		dec := decoderOfType(d, field.Type(), sf.Field[len(sf.Field)-1].field.Type())
 		fields = append(fields, &structFieldDecoder{
 			field:   sf.Field,
-			decoder: dec,
+			decoder: decoderOfField(d, field.Type(), sf.Field[len(sf.Field)-1].field.Type()),
 		})
 	}
 
 	return &structDecoder{typ: typ, fields: fields}
+}
+
+// appendSkip appends what skips field, if the field takes any bytes.
+func appendSkip(fields []*structFieldDecoder, d *decoderContext, field *Field) []*structFieldDecoder {
+	decoder := createSkipDecoderWithCache(field.Type(), d.skips)
+	if skipsNoBytes(decoder) {
+		return fields
+	}
+	return append(fields, &structFieldDecoder{decoder: decoder})
+}
+
+// decoderOfField returns the decoder of a field's type. It counts a record that
+// takes no bytes as an array counts its elements. Records that each have two
+// fields of the next would otherwise come out of nothing in their billions.
+func decoderOfField(d *decoderContext, schema Schema, typ reflect2.Type) ValDecoder {
+	decoder := decoderOfType(d, schema, typ)
+	if isRecord(schema) && d.noBytes.takesNoBytes(schema) {
+		return &noBytesRecordDecoder{decoder: decoder}
+	}
+	return decoder
+}
+
+func isRecord(schema Schema) bool {
+	if ref, ok := schema.(*RefSchema); ok {
+		schema = ref.Schema()
+	}
+	return schema.Type() == Record
+}
+
+type noBytesRecordDecoder struct {
+	decoder ValDecoder
+}
+
+func (d *noBytesRecordDecoder) Decode(ptr unsafe.Pointer, r *Reader) {
+	if r.takeNoBytes(1) {
+		d.decoder.Decode(ptr, r)
+	}
 }
 
 type structFieldStep struct {
@@ -282,30 +314,33 @@ func decoderOfRecord(d *decoderContext, schema Schema, typ reflect2.Type) ValDec
 	rec := schema.(*RecordSchema)
 	mapType := typ.(*reflect2.UnsafeMapType)
 
-	fields := make([]recordMapDecoderField, len(rec.Fields()))
-	for i, field := range rec.Fields() {
+	fields := make([]recordMapDecoderField, 0, len(rec.Fields()))
+	for _, field := range rec.Fields() {
 		switch field.action {
 		case FieldIgnore:
-			fields[i] = recordMapDecoderField{
-				name:    field.Name(),
-				decoder: createSkipDecoder(field.Type()),
-				skip:    true,
+			decoder := createSkipDecoderWithCache(field.Type(), d.skips)
+			if !skipsNoBytes(decoder) {
+				fields = append(fields, recordMapDecoderField{
+					name:    field.Name(),
+					decoder: decoder,
+					skip:    true,
+				})
 			}
 			continue
 		case FieldSetDefault:
 			if field.hasDef {
-				fields[i] = recordMapDecoderField{
+				fields = append(fields, recordMapDecoderField{
 					name:    field.Name(),
 					decoder: createDefaultDecoder(d, field, mapType.Elem()),
-				}
+				})
 				continue
 			}
 		}
 
-		fields[i] = recordMapDecoderField{
+		fields = append(fields, recordMapDecoderField{
 			name:    field.Name(),
-			decoder: decoderOfType(d, field.Type(), mapType.Elem()),
-		}
+			decoder: decoderOfField(d, field.Type(), mapType.Elem()),
+		})
 	}
 
 	return &recordMapDecoder{

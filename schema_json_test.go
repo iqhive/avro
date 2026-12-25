@@ -302,3 +302,19 @@ func TestSchema_JSON(t *testing.T) {
 		})
 	}
 }
+
+// A schema has the same JSON by itself as it has within other JSON, where
+// json.Marshal escapes what HTML gives a meaning.
+func TestSchema_MarshalJSONEscapes(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[{"name":"a","type":"bytes","default":"<&>"}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	want := `{"name":"test","type":"record","fields":[{"name":"a","type":"bytes","default":"\u003c\u0026\u003e"}]}`
+
+	alone, err := schema.(*avro.RecordSchema).MarshalJSON()
+	require.NoError(t, err)
+	assert.Equal(t, want, string(alone))
+
+	within, err := json.Marshal(schema)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(within))
+}

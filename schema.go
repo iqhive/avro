@@ -20,14 +20,6 @@ import (
 	"github.com/iqhive/avro/v2/pkg/crc64"
 )
 
-type nullDefaultType struct{}
-
-func (nullDefaultType) MarshalJSON() ([]byte, error) {
-	return []byte("null"), nil
-}
-
-var nullDefault nullDefaultType = struct{}{}
-
 var (
 	// Note: order matches the order of properties as they are named in the spec.
 	// 	https://avro.apache.org/docs/1.12.0/specification
@@ -176,9 +168,14 @@ type Schema interface {
 	// FingerprintUsing returns the fingerprint of the schema using the given algorithm or an error.
 	FingerprintUsing(FingerprintType) ([]byte, error)
 
-	// CacheFingerprint returns the unique identity of the schema.
-	// This returns a unique identity for schemas resolved from a writer schema or referencing named
-	// schemas defined outside of them, otherwise it returns the schemas Fingerprint.
+	// CacheFingerprint returns the identity by which a Config finds the codecs
+	// that it has built for the schema. That is the schema's Fingerprint if its
+	// canonical form tells all that codecs read. It is another if the schema
+	// has field defaults, field aliases or enum defaults, was resolved against
+	// a writer's schema, refers to a named type that it does not define, or
+	// holds one twice, be it the same version or another. A Config with type
+	// converters goes by more than this, because they can read docs,
+	// properties and all else in a schema.
 	CacheFingerprint() [32]byte
 }
 
@@ -342,38 +339,30 @@ func (f *fingerprinter) FingerprintUsing(typ FingerprintType, stringer fmt.Strin
 }
 
 type cacheFingerprinter struct {
-	writerFingerprint *[32]byte
-
 	cache atomic.Value // [32]byte
+	// converted is the identity for a Config with type converters.
+	converted atomic.Value // [32]byte
 }
 
 // CacheFingerprint returns the SHA256 identity of the schema.
-func (i *cacheFingerprinter) CacheFingerprint(schema Schema, fn func() []byte) [32]byte {
+func (i *cacheFingerprinter) CacheFingerprint(schema Schema) [32]byte {
 	if v := i.cache.Load(); v != nil {
 		return v.([32]byte)
 	}
 
-	fp := schema.Fingerprint()
-	refs := externalRefsIdentity(schema)
-	defs := codecIdentity(schema)
-	if i.writerFingerprint == nil && len(refs) == 0 && len(defs) == 0 {
-		i.cache.Store(fp)
-		return fp
+	ident := codecIdentity(schema, false)
+	i.cache.Store(ident)
+	return ident
+}
+
+// convertedFingerprint is CacheFingerprint for a Config with type converters.
+func (i *cacheFingerprinter) convertedFingerprint(schema Schema) [32]byte {
+	if v := i.converted.Load(); v != nil {
+		return v.([32]byte)
 	}
 
-	h := sha256.New()
-	_, _ = h.Write(fp[:])
-	_, _ = h.Write(refs)
-	_, _ = h.Write(defs)
-	if i.writerFingerprint != nil {
-		_, _ = h.Write(i.writerFingerprint[:])
-		if fn != nil {
-			_, _ = h.Write(fn())
-		}
-	}
-	var ident [32]byte
-	h.Sum(ident[:0])
-	i.cache.Store(ident)
+	ident := codecIdentity(schema, true)
+	i.converted.Store(ident)
 	return ident
 }
 
@@ -454,7 +443,8 @@ type schemaConfig struct {
 	def     any
 	order   Order
 	props   map[string]any
-	wfp     *[32]byte
+	// seen is what the parse that makes a field has met, if one does.
+	seen seenCache
 }
 
 // SchemaOption is a function that sets a schema option.
@@ -495,17 +485,9 @@ func WithProps(props map[string]any) SchemaOption {
 	}
 }
 
-func withWriterFingerprint(fp [32]byte) SchemaOption {
+func withSeen(seen seenCache) SchemaOption {
 	return func(opts *schemaConfig) {
-		opts.wfp = &fp
-	}
-}
-
-func withWriterFingerprintIfResolved(fp [32]byte, resolved bool) SchemaOption {
-	return func(opts *schemaConfig) {
-		if resolved {
-			opts.wfp = &fp
-		}
+		opts.seen = seen
 	}
 }
 
@@ -538,10 +520,9 @@ func NewPrimitiveSchema(t Type, l LogicalSchema, opts ...SchemaOption) *Primitiv
 		}
 	}
 	return &PrimitiveSchema{
-		properties:         newProperties(cfg.props, reservedProps),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		typ:                t,
-		logical:            l,
+		properties: newProperties(cfg.props, reservedProps),
+		typ:        t,
+		logical:    l,
 	}
 }
 
@@ -600,7 +581,7 @@ func (s *PrimitiveSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) 
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *PrimitiveSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, nil)
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // RecordSchema is an Avro record type schema.
@@ -628,11 +609,10 @@ func NewRecordSchema(name, namespace string, fields []*Field, opts ...SchemaOpti
 	}
 
 	return &RecordSchema{
-		name:               n,
-		properties:         newProperties(cfg.props, recordReserved),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		fields:             fields,
-		doc:                cfg.doc,
+		name:       n,
+		properties: newProperties(cfg.props, recordReserved),
+		fields:     fields,
+		doc:        cfg.doc,
 	}, nil
 }
 
@@ -670,35 +650,20 @@ func (s *RecordSchema) Fields() []*Field {
 
 // String returns the canonical form of the schema.
 func (s *RecordSchema) String() string {
-	typ := "record"
-	if s.isError {
-		typ = "error"
-	}
-
-	var buf strings.Builder
-	buf.WriteString(`{"name":"`)
-	buf.WriteString(s.FullName())
-	buf.WriteString(`","type":"`)
-	buf.WriteString(typ)
-	buf.WriteString(`","fields":[`)
-	for i, field := range s.fields {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		buf.WriteString(field.String())
-	}
-	buf.WriteString(`]}`)
-	return buf.String()
+	return canonicalText(s)
 }
 
 // MarshalJSON marshals the schema to json.
 func (s *RecordSchema) MarshalJSON() ([]byte, error) {
-	buf := new(bytes.Buffer)
+	return marshalJSON(s)
+}
+
+func (s *RecordSchema) writeJSON(buf *bytes.Buffer) error {
 	buf.WriteString(`{"name":"` + s.full + `"`)
 	if len(s.aliases) > 0 {
 		aliasesJSON, err := json.Marshal(s.aliases)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.WriteString(`,"aliases":`)
 		buf.Write(aliasesJSON)
@@ -706,7 +671,7 @@ func (s *RecordSchema) MarshalJSON() ([]byte, error) {
 	if s.doc != "" {
 		docJSON, err := json.Marshal(s.doc)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.WriteString(`,"doc":`)
 		buf.Write(docJSON)
@@ -716,17 +681,21 @@ func (s *RecordSchema) MarshalJSON() ([]byte, error) {
 	} else {
 		buf.WriteString(`,"type":"record"`)
 	}
-	fieldsJSON, err := json.Marshal(s.fields)
-	if err != nil {
-		return nil, err
+	buf.WriteString(`,"fields":[`)
+	for i, field := range s.fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		if err := field.writeJSON(buf); err != nil {
+			return err
+		}
 	}
-	buf.WriteString(`,"fields":`)
-	buf.Write(fieldsJSON)
+	buf.WriteByte(']')
 	if err := s.marshalPropertiesToJSON(buf); err != nil {
-		return nil, err
+		return err
 	}
-	buf.WriteString("}")
-	return buf.Bytes(), nil
+	buf.WriteByte('}')
+	return nil
 }
 
 // Fingerprint returns the SHA256 fingerprint of the schema.
@@ -741,17 +710,7 @@ func (s *RecordSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *RecordSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, func() []byte {
-		var defs []any
-		for _, field := range s.fields {
-			if !field.HasDefault() {
-				continue
-			}
-			defs = append(defs, field.Default())
-		}
-		b, _ := json.Marshal(defs)
-		return b
-	})
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // Field is an Avro record type field.
@@ -764,6 +723,8 @@ type Field struct {
 	typ     Schema
 	hasDef  bool
 	def     any
+	// defSize is about how many bytes def takes when written in full.
+	defSize int64
 	order   Order
 
 	// action mainly used when decoding data that lack the field for schema evolution purposes.
@@ -812,11 +773,16 @@ func NewField(name string, typ Schema, opts ...SchemaOption) (*Field, error) {
 	}
 
 	if cfg.def != NoDefault {
-		def, err := validateDefault(name, typ, cfg.def)
-		if err != nil {
-			return nil, err
+		check := defaultCheck{seen: cfg.seen, size: defaultSize(cfg.def)}
+		def, ok := check.valid(typ, cfg.def)
+		if check.err != nil {
+			return nil, fmt.Errorf("avro: invalid default for field %s: %w", name, check.err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("avro: invalid default for field %s. %+v not a %s", name, def, typ.Type())
 		}
 		f.def = def
+		f.defSize = check.size
 		f.hasDef = true
 	}
 
@@ -847,10 +813,6 @@ func (f *Field) HasDefault() bool {
 //
 // The only time a nil default is valid is for a Null Type.
 func (f *Field) Default() any {
-	if f.def == nullDefault {
-		return nil
-	}
-
 	return f.def
 }
 
@@ -885,17 +847,22 @@ func (f *Field) Order() Order {
 
 // String returns the canonical form of a field.
 func (f *Field) String() string {
-	return `{"name":"` + f.name + `","type":` + f.typ.String() + `}`
+	var buf strings.Builder
+	writeCanonicalField(&buf, f)
+	return buf.String()
 }
 
 // MarshalJSON marshals the schema to json.
 func (f *Field) MarshalJSON() ([]byte, error) {
-	buf := new(bytes.Buffer)
+	return marshalJSON(f)
+}
+
+func (f *Field) writeJSON(buf *bytes.Buffer) error {
 	buf.WriteString(`{"name":"` + f.name + `"`)
 	if len(f.aliases) > 0 {
 		aliasesJSON, err := json.Marshal(f.aliases)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.WriteString(`,"aliases":`)
 		buf.Write(aliasesJSON)
@@ -903,21 +870,19 @@ func (f *Field) MarshalJSON() ([]byte, error) {
 	if f.doc != "" {
 		docJSON, err := json.Marshal(f.doc)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.WriteString(`,"doc":`)
 		buf.Write(docJSON)
 	}
-	typeJSON, err := json.Marshal(f.typ)
-	if err != nil {
-		return nil, err
-	}
 	buf.WriteString(`,"type":`)
-	buf.Write(typeJSON)
+	if err := writeSchemaJSON(buf, f.typ); err != nil {
+		return err
+	}
 	if f.hasDef {
 		defaultValueJSON, err := marshalDefaultJSON(f.Default())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		buf.WriteString(`,"default":`)
 		buf.Write(defaultValueJSON)
@@ -926,10 +891,10 @@ func (f *Field) MarshalJSON() ([]byte, error) {
 		buf.WriteString(`,"order":"` + string(f.order) + `"`)
 	}
 	if err := f.marshalPropertiesToJSON(buf); err != nil {
-		return nil, err
+		return err
 	}
-	buf.WriteString("}")
-	return buf.Bytes(), nil
+	buf.WriteByte('}')
+	return nil
 }
 
 // marshalDefaultJSON marshals a field default to its JSON form.
@@ -1030,6 +995,9 @@ type EnumSchema struct {
 	// encodedSymbols is the symbols of the encoded value.
 	// It's only used in the context of write-read schema resolution.
 	encodedSymbols []string
+
+	// places holds the index of each symbol: see index.
+	places atomic.Pointer[map[string]int]
 }
 
 // NewEnumSchema creates a new enum schema instance.
@@ -1062,25 +1030,45 @@ func NewEnumSchema(name, namespace string, symbols []string, opts ...SchemaOptio
 
 	var def string
 	if d, ok := cfg.def.(string); ok && d != "" {
-		if !hasSymbol(symbols, d) {
+		if !slices.Contains(symbols, d) {
 			return nil, fmt.Errorf("avro: symbol default %q must be a symbol", d)
 		}
 		def = d
 	}
 
 	return &EnumSchema{
-		name:               n,
-		properties:         newProperties(cfg.props, enumReserved),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		symbols:            symbols,
-		def:                def,
-		doc:                cfg.doc,
+		name:       n,
+		properties: newProperties(cfg.props, enumReserved),
+		symbols:    symbols,
+		def:        def,
+		doc:        cfg.doc,
 	}, nil
 }
 
-func hasSymbol(symbols []string, sym string) bool {
-	return slices.Contains(symbols, sym)
+// index returns the index of symbol, or -1. It is wanted for each value, and a
+// stranger's schema can hold an enum of 100,000 symbols, so those of a long one
+// are looked up in a map.
+func (s *EnumSchema) index(symbol string) int {
+	if len(s.symbols) <= fewNames {
+		return slices.Index(s.symbols, symbol)
+	}
+	places := s.places.Load()
+	if places == nil {
+		places = &map[string]int{}
+		for i, sym := range s.symbols {
+			(*places)[sym] = i
+		}
+		s.places.Store(places)
+	}
+	if i, ok := (*places)[symbol]; ok {
+		return i
+	}
+	return -1
 }
+
+// fewNames is how many names are looked through one by one, which is as fast as
+// a map for so few.
+const fewNames = 16
 
 // Type returns the type of the schema.
 func (s *EnumSchema) Type() Type {
@@ -1112,7 +1100,7 @@ func (s *EnumSchema) Symbol(i int) (string, bool) {
 	}
 
 	symbol := symbols[i]
-	if resolv && !hasSymbol(s.symbols, symbol) {
+	if resolv && s.index(symbol) < 0 {
 		if !s.HasDefault() {
 			return "", false
 		}
@@ -1198,12 +1186,7 @@ func (s *EnumSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *EnumSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, func() []byte {
-		if !s.HasDefault() {
-			return []byte{}
-		}
-		return []byte(s.Default())
-	})
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // ArraySchema is an Avro array type schema.
@@ -1223,9 +1206,8 @@ func NewArraySchema(items Schema, opts ...SchemaOption) *ArraySchema {
 	}
 
 	return &ArraySchema{
-		properties:         newProperties(cfg.props, arrayReserved),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		items:              items,
+		properties: newProperties(cfg.props, arrayReserved),
+		items:      items,
 	}
 }
 
@@ -1241,24 +1223,24 @@ func (s *ArraySchema) Items() Schema {
 
 // String returns the canonical form of the schema.
 func (s *ArraySchema) String() string {
-	return `{"type":"array","items":` + s.items.String() + `}`
+	return canonicalText(s)
 }
 
 // MarshalJSON marshals the schema to json.
 func (s *ArraySchema) MarshalJSON() ([]byte, error) {
-	buf := new(bytes.Buffer)
-	buf.WriteString(`{"type":"array"`)
-	itemsJSON, err := json.Marshal(s.items)
-	if err != nil {
-		return nil, err
+	return marshalJSON(s)
+}
+
+func (s *ArraySchema) writeJSON(buf *bytes.Buffer) error {
+	buf.WriteString(`{"type":"array","items":`)
+	if err := writeSchemaJSON(buf, s.items); err != nil {
+		return err
 	}
-	buf.WriteString(`,"items":`)
-	buf.Write(itemsJSON)
-	if err = s.marshalPropertiesToJSON(buf); err != nil {
-		return nil, err
+	if err := s.marshalPropertiesToJSON(buf); err != nil {
+		return err
 	}
-	buf.WriteString("}")
-	return buf.Bytes(), nil
+	buf.WriteByte('}')
+	return nil
 }
 
 // Fingerprint returns the SHA256 fingerprint of the schema.
@@ -1273,7 +1255,7 @@ func (s *ArraySchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *ArraySchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, nil)
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // MapSchema is an Avro map type schema.
@@ -1293,9 +1275,8 @@ func NewMapSchema(values Schema, opts ...SchemaOption) *MapSchema {
 	}
 
 	return &MapSchema{
-		properties:         newProperties(cfg.props, mapReserved),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		values:             values,
+		properties: newProperties(cfg.props, mapReserved),
+		values:     values,
 	}
 }
 
@@ -1311,24 +1292,24 @@ func (s *MapSchema) Values() Schema {
 
 // String returns the canonical form of the schema.
 func (s *MapSchema) String() string {
-	return `{"type":"map","values":` + s.values.String() + `}`
+	return canonicalText(s)
 }
 
 // MarshalJSON marshals the schema to json.
 func (s *MapSchema) MarshalJSON() ([]byte, error) {
-	buf := new(bytes.Buffer)
-	buf.WriteString(`{"type":"map"`)
-	valuesJSON, err := json.Marshal(s.values)
-	if err != nil {
-		return nil, err
+	return marshalJSON(s)
+}
+
+func (s *MapSchema) writeJSON(buf *bytes.Buffer) error {
+	buf.WriteString(`{"type":"map","values":`)
+	if err := writeSchemaJSON(buf, s.values); err != nil {
+		return err
 	}
-	buf.WriteString(`,"values":`)
-	buf.Write(valuesJSON)
 	if err := s.marshalPropertiesToJSON(buf); err != nil {
-		return nil, err
+		return err
 	}
-	buf.WriteString("}")
-	return buf.Bytes(), nil
+	buf.WriteByte('}')
+	return nil
 }
 
 // Fingerprint returns the SHA256 fingerprint of the schema.
@@ -1343,7 +1324,7 @@ func (s *MapSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *MapSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, nil)
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // UnionSchema is an Avro union type schema.
@@ -1355,14 +1336,9 @@ type UnionSchema struct {
 }
 
 // NewUnionSchema creates a union schema instance.
-func NewUnionSchema(types []Schema, opts ...SchemaOption) (*UnionSchema, error) {
+func NewUnionSchema(types []Schema, _ ...SchemaOption) (*UnionSchema, error) {
 	if len(types) == 0 {
 		return nil, errors.New("avro: union type must have at least one member")
-	}
-
-	var cfg schemaConfig
-	for _, opt := range opts {
-		opt(&cfg)
 	}
 
 	seen := map[string]bool{}
@@ -1379,10 +1355,7 @@ func NewUnionSchema(types []Schema, opts ...SchemaOption) (*UnionSchema, error) 
 		seen[strType] = true
 	}
 
-	return &UnionSchema{
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		types:              types,
-	}, nil
+	return &UnionSchema{types: types}, nil
 }
 
 // Type returns the type of the schema.
@@ -1425,21 +1398,26 @@ func (s *UnionSchema) Indices() (null, typ int) {
 
 // String returns the canonical form of the schema.
 func (s *UnionSchema) String() string {
-	var buf strings.Builder
+	return canonicalText(s)
+}
+
+// MarshalJSON marshals the schema to json.
+func (s *UnionSchema) MarshalJSON() ([]byte, error) {
+	return marshalJSON(s)
+}
+
+func (s *UnionSchema) writeJSON(buf *bytes.Buffer) error {
 	buf.WriteByte('[')
 	for i, typ := range s.types {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		buf.WriteString(typ.String())
+		if err := writeSchemaJSON(buf, typ); err != nil {
+			return err
+		}
 	}
 	buf.WriteByte(']')
-	return buf.String()
-}
-
-// MarshalJSON marshals the schema to json.
-func (s *UnionSchema) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s.types)
+	return nil
 }
 
 // Fingerprint returns the SHA256 fingerprint of the schema.
@@ -1454,7 +1432,7 @@ func (s *UnionSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *UnionSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, nil)
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // FixedSchema is an Avro fixed type schema.
@@ -1510,11 +1488,10 @@ func NewFixedSchema(
 		}
 	}
 	return &FixedSchema{
-		name:               n,
-		properties:         newProperties(cfg.props, reservedProps),
-		cacheFingerprinter: cacheFingerprinter{writerFingerprint: cfg.wfp},
-		size:               size,
-		logical:            logical,
+		name:       n,
+		properties: newProperties(cfg.props, reservedProps),
+		size:       size,
+		logical:    logical,
 	}, nil
 }
 
@@ -1587,13 +1564,14 @@ func (s *FixedSchema) FingerprintUsing(typ FingerprintType) ([]byte, error) {
 
 // CacheFingerprint returns unique identity of the schema.
 func (s *FixedSchema) CacheFingerprint() [32]byte {
-	return s.cacheFingerprinter.CacheFingerprint(s, nil)
+	return s.cacheFingerprinter.CacheFingerprint(s)
 }
 
 // NullSchema is an Avro null type schema.
 type NullSchema struct {
 	properties
 	fingerprinter
+	cacheFingerprinter
 }
 
 // NewNullSchema creates a new NullSchema.
@@ -1748,7 +1726,7 @@ func (s *DecimalLogicalSchema) Scale() int {
 // String returns the canonical form of the logical schema.
 func (s *DecimalLogicalSchema) String() string {
 	var scale string
-	if s.scale > 0 {
+	if s.scale != 0 {
 		scale = `,"scale":` + strconv.Itoa(s.scale)
 	}
 	precision := strconv.Itoa(s.prec)
@@ -1781,14 +1759,6 @@ func validateName(name string) error {
 	}
 
 	return nil
-}
-
-func validateDefault(name string, schema Schema, def any) (any, error) {
-	def, ok := isValidDefault(schema, def)
-	if !ok {
-		return nil, fmt.Errorf("avro: invalid default for field %s. %+v not a %s", name, def, schema.Type())
-	}
-	return def, nil
 }
 
 // float32Overflow is halfway between math.MaxFloat32 and 2^128: a float64 at
@@ -1921,20 +1891,59 @@ func digitsEnd(s string, start int) int {
 	return len(s)
 }
 
-func isValidDefault(schema Schema, def any) (any, bool) {
+// defaultSize returns about how many bytes a default takes as it is given.
+func defaultSize(def any) int64 {
+	size := int64(64)
+	switch def := def.(type) {
+	case string:
+		size += int64(len(def))
+	case json.Number:
+		size += int64(len(def))
+	case []any:
+		for _, v := range def {
+			size += defaultSize(v)
+		}
+	case map[string]any:
+		for k, v := range def {
+			size += int64(len(k)) + defaultSize(v)
+		}
+	}
+	return size
+}
+
+// defaultCheck checks the default of one field. The default of a record takes
+// over the defaults of the fields that it leaves out, and is filled in here.
+type defaultCheck struct {
+	seen seenCache
+	// size is about how many bytes the default takes when written in full.
+	size int64
+	err  error
+}
+
+// takeOver counts the default of field, which this one takes over.
+func (c *defaultCheck) takeOver(field *Field) bool {
+	size := int64(len(field.name)) + field.defSize
+	c.size += size
+	c.err = c.seen.expansion.take(size)
+	return c.err == nil
+}
+
+// valid reports whether def is a default of schema, and returns it as the
+// codecs take it.
+func (c *defaultCheck) valid(schema Schema, def any) (any, bool) {
 	switch schema.Type() {
 	case Ref:
 		ref := schema.(*RefSchema)
-		return isValidDefault(ref.Schema(), def)
+		return c.valid(ref.Schema(), def)
 	case Null:
-		return nullDefault, def == nil
+		return nil, def == nil
 	case Enum:
 		v, ok := def.(string)
 		if !ok || len(v) == 0 {
 			return def, false
 		}
 
-		return def, slices.Contains(schema.(*EnumSchema).symbols, v)
+		return def, schema.(*EnumSchema).index(v) >= 0
 	case String:
 		if _, ok := def.(string); ok {
 			return def, true
@@ -2039,7 +2048,7 @@ func isValidDefault(schema Schema, def any) (any, bool) {
 
 		as := schema.(*ArraySchema)
 		for i, v := range arr {
-			v, ok := isValidDefault(as.Items(), v)
+			v, ok := c.valid(as.Items(), v)
 			if !ok {
 				return nil, false
 			}
@@ -2054,7 +2063,7 @@ func isValidDefault(schema Schema, def any) (any, bool) {
 
 		ms := schema.(*MapSchema)
 		for k, v := range m {
-			v, ok := isValidDefault(ms.Values(), v)
+			v, ok := c.valid(ms.Values(), v)
 			if !ok {
 				return nil, false
 			}
@@ -2064,7 +2073,7 @@ func isValidDefault(schema Schema, def any) (any, bool) {
 		return m, true
 	case Union:
 		unionSchema := schema.(*UnionSchema)
-		return isValidDefault(unionSchema.Types()[0], def)
+		return c.valid(unionSchema.Types()[0], def)
 	case Record:
 		m, ok := def.(map[string]any)
 		if !ok {
@@ -2077,14 +2086,19 @@ func isValidDefault(schema Schema, def any) (any, bool) {
 				// all of its fields have been parsed.
 				return nil, false
 			}
-			fieldDef := field.Default()
-			if newDef, ok := m[field.Name()]; ok {
-				fieldDef = newDef
-			} else if !field.HasDefault() {
-				return nil, false
+			given, ok := m[field.Name()]
+			if !ok {
+				if !field.HasDefault() || !c.takeOver(field) {
+					return nil, false
+				}
+				// This was checked when the field was made. To check it again
+				// takes twice as long for each level of records that have two
+				// fields with such a default.
+				m[field.Name()] = field.def
+				continue
 			}
 
-			v, ok := isValidDefault(field.Type(), fieldDef)
+			v, ok := c.valid(field.Type(), given)
 			if !ok {
 				return nil, false
 			}

@@ -9,7 +9,7 @@ import (
 func TestCreateSkipDecoder_UnsupportedType(t *testing.T) {
 	schema := NewPrimitiveSchema(Type("test"), nil)
 
-	dec := createSkipDecoder(schema)
+	dec := createSkipDecoderWithCache(schema, skipDecoders{})
 
 	assert.IsType(t, &errorDecoder{}, dec)
 }

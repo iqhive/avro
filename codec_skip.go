@@ -5,14 +5,13 @@ import (
 	"unsafe"
 )
 
-func createSkipDecoder(schema Schema) ValDecoder {
-	return createSkipDecoderWithCache(schema, make(map[[32]byte]ValDecoder))
-}
+// skipDecoders holds the skip decoders of the records met in one build.
+type skipDecoders map[*RecordSchema]ValDecoder
 
 // createSkipDecoderWithCache skips schema as the writer wrote it: a schema
 // resolved against a writer's holds the reader's shape, and a skip must read
 // the writer's bytes.
-func createSkipDecoderWithCache(schema Schema, cache map[[32]byte]ValDecoder) ValDecoder {
+func createSkipDecoderWithCache(schema Schema, cache skipDecoders) ValDecoder {
 	typ := schema.Type()
 	if prim, ok := schema.(*PrimitiveSchema); ok && prim.encodedType != "" {
 		// A promoted primitive (an int read as a double) was written as the
@@ -46,22 +45,18 @@ func createSkipDecoderWithCache(schema Schema, cache map[[32]byte]ValDecoder) Va
 		return &bytesSkipDecoder{}
 
 	case Record:
-		fingerprint := schema.CacheFingerprint()
-		if decoder, ok := cache[fingerprint]; ok {
+		rec := schema.(*RecordSchema)
+		if decoder, ok := cache[rec]; ok {
 			return decoder
 		}
 
 		deferred := &deferDecoder{}
-		cache[fingerprint] = deferred
-		deferred.decoder = skipDecoderOfRecord(schema, cache)
+		cache[rec] = deferred
+		deferred.decoder = skipDecoderOfRecord(rec, cache)
 		return deferred.decoder
 
 	case Ref:
-		ref := schema.(*RefSchema).Schema()
-		if decoder, ok := cache[ref.CacheFingerprint()]; ok {
-			return decoder
-		}
-		return createSkipDecoderWithCache(ref, cache)
+		return createSkipDecoderWithCache(schema.(*RefSchema).Schema(), cache)
 
 	case Enum:
 		return &enumSkipDecoder{symbols: schema.(*EnumSchema).Symbols()}
@@ -125,11 +120,8 @@ func (c *bytesSkipDecoder) Decode(_ unsafe.Pointer, r *Reader) {
 	r.SkipBytes()
 }
 
-func skipDecoderOfRecord(schema Schema, cache map[[32]byte]ValDecoder) ValDecoder {
-	rec := schema.(*RecordSchema)
-
+func skipDecoderOfRecord(rec *RecordSchema, cache skipDecoders) ValDecoder {
 	decoders := make([]ValDecoder, 0, len(rec.Fields()))
-	noBytes := true
 	for _, field := range rec.Fields() {
 		// Resolution fills a field the writer lacks from its default: the
 		// data does not hold it.
@@ -137,20 +129,24 @@ func skipDecoderOfRecord(schema Schema, cache map[[32]byte]ValDecoder) ValDecode
 			continue
 		}
 		decoder := createSkipDecoderWithCache(field.Type(), cache)
+		// A step for each field that takes no bytes, or for each record around
+		// a single field, would make a byte of data cost as much as a stranger
+		// makes the schema long.
+		if skipsNoBytes(decoder) {
+			continue
+		}
+		if inner, ok := decoder.(*recordSkipDecoder); ok && len(inner.decoders) == 1 {
+			decoder = inner.decoders[0]
+		}
 		decoders = append(decoders, decoder)
-		noBytes = noBytes && skipsNoBytes(decoder)
 	}
 
-	return &recordSkipDecoder{
-		decoders: decoders,
-		noBytes:  noBytes,
-	}
+	return &recordSkipDecoder{decoders: decoders}
 }
 
+// recordSkipDecoder holds the decoders of the fields that take bytes.
 type recordSkipDecoder struct {
 	decoders []ValDecoder
-	// noBytes is whether every field skips no bytes.
-	noBytes bool
 }
 
 // skipsNoBytes reports whether skip decoder d reads no bytes, whatever the
@@ -164,7 +160,7 @@ func skipsNoBytes(d ValDecoder) bool {
 	case *fixedSkipDecoder:
 		return d.size == 0
 	case *recordSkipDecoder:
-		return d.noBytes
+		return len(d.decoders) == 0
 	case *deferDecoder:
 		return d.decoder != nil && skipsNoBytes(d.decoder)
 	default:
@@ -193,7 +189,7 @@ func (c *enumSkipDecoder) Decode(_ unsafe.Pointer, r *Reader) {
 	r.SkipInt()
 }
 
-func skipDecoderOfArray(schema Schema, cache map[[32]byte]ValDecoder) ValDecoder {
+func skipDecoderOfArray(schema Schema, cache skipDecoders) ValDecoder {
 	arr := schema.(*ArraySchema)
 	decoder := createSkipDecoderWithCache(arr.Items(), cache)
 
@@ -236,7 +232,7 @@ func (d *sliceSkipDecoder) Decode(_ unsafe.Pointer, r *Reader) {
 	r.leave()
 }
 
-func skipDecoderOfMap(schema Schema, cache map[[32]byte]ValDecoder) ValDecoder {
+func skipDecoderOfMap(schema Schema, cache skipDecoders) ValDecoder {
 	m := schema.(*MapSchema)
 	decoder := createSkipDecoderWithCache(m.Values(), cache)
 
@@ -275,7 +271,7 @@ func (d *mapSkipDecoder) Decode(_ unsafe.Pointer, r *Reader) {
 	r.leave()
 }
 
-func skipDecoderOfUnion(schema Schema, cache map[[32]byte]ValDecoder) ValDecoder {
+func skipDecoderOfUnion(schema Schema, cache skipDecoders) ValDecoder {
 	union := schema.(*UnionSchema)
 
 	decoders := make([]ValDecoder, len(union.Types()))

@@ -2,7 +2,9 @@ package avro_test
 
 import (
 	"bytes"
+	"fmt"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -1049,5 +1051,72 @@ func TestEncoder_UnionResolver(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, buf.Bytes())
 		})
+	}
+}
+
+// The encoders of values that interfaces hold are built at the first value of
+// a type and kept, each for its place in the schema and its type of the union.
+func TestEncoder_InterfacesOfManyTypes(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"array","items":["null","int",
+		{"type":"enum","name":"up","symbols":["a","b"]},{"type":"enum","name":"down","symbols":["b","a"]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	enum := func(name string) any { return map[string]any{name: "a"} }
+
+	got, err := avro.Config{}.Freeze().Marshal(schema, []any{1, enum("up"), enum("down"), nil, enum("up"), 1})
+	require.NoError(t, err)
+	// The block's count, below zero, and its size, then a type and a value each.
+	assert.Equal(t, []byte{11, 22, 2, 2, 4, 0, 6, 2, 0, 4, 0, 2, 2, 0}, got)
+}
+
+func TestEncoder_InterfacesConcurrentFirstUse(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"node","fields":[{"name":"next","type":["null","node",
+		{"type":"record","name":"leaf","fields":[{"name":"up","type":["null","node","leaf"]}]}]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	node := func(next any) any { return map[string]any{"node": map[string]any{"next": next}} }
+	value := map[string]any{"next": node(node(map[string]any{"leaf": map[string]any{"up": node(nil)}}))}
+	for range 20 {
+		api := avro.Config{}.Freeze()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				got, err := api.Marshal(schema, value)
+				assert.NoError(t, err)
+				assert.Equal(t, []byte{2, 2, 4, 2, 0}, got)
+			})
+		}
+		wg.Wait()
+	}
+}
+
+// The types of a long union are looked up in a map.
+func TestEncoder_UnionOfManyTypes(t *testing.T) {
+	union := func(first string, n int) avro.Schema {
+		text := "[" + first
+		for i := range n {
+			text += fmt.Sprintf(`,{"type":"fixed","name":"T%d","size":1}`, i)
+		}
+		schema, err := avro.ParseWithCache(text+"]", "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	for _, n := range []int{1, 15, 16, 40} {
+		schema := union(`"null"`, n)
+		for i := range n {
+			got, err := avro.Marshal(schema, map[string]any{fmt.Sprintf("T%d", i): [1]byte{7}})
+			require.NoError(t, err)
+			assert.Equal(t, []byte{byte(2 * (i + 1)), 7}, got)
+		}
+		got, err := avro.Marshal(schema, map[string]any{})
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0}, got)
+		_, err = avro.Marshal(schema, map[string]any{fmt.Sprintf("T%d", n): [1]byte{7}})
+		assert.ErrorContains(t, err, "unknown union type")
+
+		// Two types of the writer's can become one of the reader's.
+		resolved, err := avro.NewSchemaCompatibility().Resolve(union(`"long"`, n), union(`"int","long"`, n))
+		require.NoError(t, err)
+		got, err = avro.Marshal(resolved, map[string]any{"long": int64(5)})
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0, 10}, got)
 	}
 }

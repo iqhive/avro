@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"unsafe"
 
 	"github.com/modern-go/reflect2"
@@ -59,7 +58,7 @@ func (c *enumCodec) Decode(ptr unsafe.Pointer, r *Reader) {
 
 func (c *enumCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 	str := *(*string)(ptr)
-	if i := slices.Index(c.enum.symbols, str); i >= 0 {
+	if i := c.enum.index(str); i >= 0 {
 		w.WriteInt(int32(i))
 		return
 	}
@@ -118,11 +117,8 @@ func (c *enumTextMarshalerCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 		return
 	}
 
-	for i, sym := range c.enum.symbols {
-		if string(b) != sym {
-			continue
-		}
-
+	// The symbol is only compared, so it need not be copied.
+	if i := c.enum.index(unsafe.String(unsafe.SliceData(b), len(b))); i >= 0 {
 		w.WriteInt(int32(i))
 		return
 	}
@@ -155,16 +151,12 @@ func (c *enumTextAppenderCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 		return
 	}
 
-	for i, sym := range c.enum.symbols {
-		if string(b) != sym {
-			continue
-		}
-
-		w.scratch = b
+	w.scratch = b
+	// The symbol is only compared, so it can share the buffer.
+	if i := c.enum.index(unsafe.String(unsafe.SliceData(b), len(b))); i >= 0 {
 		w.WriteInt(int32(i))
 		return
 	}
 
-	w.scratch = b
 	w.Error = fmt.Errorf("avro: unknown enum symbol: %s", string(b))
 }

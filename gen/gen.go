@@ -15,6 +15,7 @@ import (
 
 	"github.com/ettle/strcase"
 	"github.com/iqhive/avro/v2"
+	"github.com/iqhive/avro/v2/internal/schemax"
 	"golang.org/x/tools/imports"
 )
 
@@ -285,11 +286,23 @@ type Generator struct {
 	nameCaser         *strcase.Caser
 
 	// typeNames maps each Go type name given to a record or an enum to the
-	// full name of the Avro type it was given for.
-	typeNames map[string]string
+	// Avro type it was given for.
+	typeNames map[string]avroType
 	// nameClashes holds the Avro types that would share a Go type, which
 	// Write reports.
 	nameClashes []string
+	// redefined holds the full names of the Avro types met with two unlike
+	// definitions, which Write reports too.
+	redefined []string
+	// parsed holds the types of the schemas in typedefs, as the generated
+	// package has them when it has parsed these.
+	parsed *avro.SchemaCache
+}
+
+// avroType is a named Avro type and what defines it (see definition).
+type avroType struct {
+	fullName   string
+	definition string
 }
 
 // NewGenerator returns a generator.
@@ -301,6 +314,7 @@ func NewGenerator(pkg string, tags map[string]TagStyle, opts ...OptsFunc) *Gener
 		template: outputTemplate,
 		pkg:      pkg,
 		tags:     clonedTags,
+		parsed:   &avro.SchemaCache{},
 	}
 
 	for _, opt := range opts {
@@ -330,6 +344,8 @@ func (g *Generator) Reset() {
 	clear(g.usedFieldTypes)
 	clear(g.typeNames)
 	g.nameClashes = g.nameClashes[:0]
+	g.redefined = g.redefined[:0]
+	g.parsed = &avro.SchemaCache{}
 }
 
 // Parse parses an avro schema into Go types.
@@ -383,7 +399,7 @@ func (g *Generator) generate(schema avro.Schema, metadata any) string {
 }
 
 func (g *Generator) resolveEnum(s *avro.EnumSchema) string {
-	g.claimTypeName(s.Name(), s.FullName())
+	g.claimTypeName(s.Name(), s)
 	if !g.hasTypeEnum(s.Name()) {
 		g.typeenums = append(g.typeenums, newTypeEnum(s.Name(), s.Symbols()))
 	}
@@ -415,7 +431,7 @@ func (g *Generator) resolveRecordSchema(schema *avro.RecordSchema, metadata any)
 	}
 
 	typeName := g.resolveTypeName(schema)
-	g.claimTypeName(typeName, schema.FullName())
+	g.claimTypeName(typeName, schema)
 	if !g.hasTypeDef(typeName) {
 		g.typedefs = append(
 			g.typedefs,
@@ -451,6 +467,16 @@ func (g *Generator) ValidateFieldTypes() error {
 }
 
 func (g *Generator) rawSchema(schema *avro.RecordSchema) string {
+	// The generated code parses the text of each struct after those of the
+	// structs before it, and a record within another can name a type that none
+	// of them defines, such as an enum or the record around it.
+	// These are its types, and not those of a completed copy: the identity of a
+	// type depends on where the types in it are defined.
+	types := schemax.Types(schema)
+	if whole, err := schemax.Complete(schema, g.parsed); err == nil {
+		schema = whole.(*avro.RecordSchema)
+	}
+	g.parsed.AddAll(types)
 	if g.fullSchema {
 		schemaJSON, err := schema.MarshalJSON()
 		if err != nil {
@@ -461,25 +487,75 @@ func (g *Generator) rawSchema(schema *avro.RecordSchema) string {
 	return schema.String()
 }
 
-// claimTypeName records that the Go type name stands for the Avro type
-// fullName. Only the first Avro type given a Go name gets a Go type, so a
-// second one with the same name would be decoded into the first's type, its
-// own fields or symbols lost: Write reports it instead.
-func (g *Generator) claimTypeName(name, fullName string) {
+// claimTypeName records that the Go type name stands for the Avro type schema.
+// Only the first Avro type given a Go name gets a Go type, so a second one with
+// the same name, or a second definition of the first, would be decoded into the
+// first's type, its own fields or symbols lost: Write reports it instead.
+func (g *Generator) claimTypeName(name string, schema avro.NamedSchema) {
+	typ := avroType{fullName: schema.FullName(), definition: definition(schema)}
 	prev, ok := g.typeNames[name]
 	if !ok {
 		if g.typeNames == nil {
-			g.typeNames = map[string]string{}
+			g.typeNames = map[string]avroType{}
 		}
-		g.typeNames[name] = fullName
+		g.typeNames[name] = typ
 		return
 	}
-	if prev == fullName {
+	if prev == typ {
 		return
 	}
-	clash := fmt.Sprintf("%s and %s would both be Go type %s", prev, fullName, name)
+	if prev.fullName == typ.fullName {
+		if !slices.Contains(g.redefined, typ.fullName) {
+			g.redefined = append(g.redefined, typ.fullName)
+		}
+		return
+	}
+	clash := fmt.Sprintf("%s and %s would both be Go type %s", prev.fullName, typ.fullName, name)
 	if !slices.Contains(g.nameClashes, clash) {
 		g.nameClashes = append(g.nameClashes, clash)
+	}
+}
+
+// definition returns what tells one definition of a type from another, as the
+// parser does when a schema defines a name twice: fields, symbols, sizes and
+// logical types, but not docs, defaults, aliases or other properties. A record
+// within the type is there by its name alone, since the generator compares that
+// one's definitions too.
+func definition(schema avro.Schema) string {
+	record, ok := schema.(*avro.RecordSchema)
+	if !ok {
+		return typeIn(schema)
+	}
+	fields := make([]string, 0, len(record.Fields()))
+	for _, f := range record.Fields() {
+		fields = append(fields, f.Name()+" "+typeIn(f.Type()))
+	}
+	kind := avro.Record
+	if record.IsError() {
+		kind = avro.Error
+	}
+	return string(kind) + "{" + strings.Join(fields, ",") + "}"
+}
+
+// typeIn returns a type as definition writes it within another.
+func typeIn(schema avro.Schema) string {
+	switch s := schema.(type) {
+	case *avro.RefSchema:
+		return typeIn(s.Schema())
+	case *avro.RecordSchema:
+		return s.FullName()
+	case *avro.ArraySchema:
+		return "array<" + typeIn(s.Items()) + ">"
+	case *avro.MapSchema:
+		return "map<" + typeIn(s.Values()) + ">"
+	case *avro.UnionSchema:
+		types := make([]string, 0, len(s.Types()))
+		for _, typ := range s.Types() {
+			types = append(types, typeIn(typ))
+		}
+		return "[" + strings.Join(types, ",") + "]"
+	default:
+		return s.String()
 	}
 }
 
@@ -577,9 +653,13 @@ func (g *Generator) addImports(stdImport, thirdPartyImport string) {
 	}
 }
 
-// Write writes Go code from the parsed schemas. It fails if two Avro types
-// would become one Go type.
+// Write writes Go code from the parsed schemas. It fails if two Avro types, or
+// two unlike definitions of one, would become one Go type.
 func (g *Generator) Write(w io.Writer) error {
+	if len(g.redefined) > 0 {
+		return fmt.Errorf("gen: the schemas hold unlike definitions of %s; generate each into a package of its own",
+			strings.Join(g.redefined, ", "))
+	}
 	if len(g.nameClashes) > 0 {
 		hint := "rename one, or for records set FullName"
 		if g.fullName {

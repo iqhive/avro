@@ -2,6 +2,7 @@ package avro_test
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/iqhive/avro/v2"
@@ -394,4 +395,57 @@ func TestDecoder_RefStruct(t *testing.T) {
 	}
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
+}
+
+func TestDecoder_SkipsNestedRecords(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[
+		{"name":"two","type":{"type":"record","name":"Two","fields":[{"name":"none","type":"null"},
+			{"name":"inner","type":{"type":"record","name":"Inner","fields":[{"name":"a","type":"string"},{"name":"b","type":"int"}]}}]}},
+		{"name":"one","type":{"type":"record","name":"One","fields":[
+			{"name":"inner","type":{"type":"record","name":"Single","fields":[{"name":"c","type":"string"}]}}]}},
+		{"name":"again","type":{"type":"array","items":"Inner"}},
+		{"name":"n","type":"int"}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	inner := map[string]any{"a": "one", "b": 2}
+	data, err := avro.Marshal(schema, map[string]any{
+		"two": map[string]any{"none": nil, "inner": inner}, "one": map[string]any{"inner": map[string]any{"c": "three"}},
+		"again": []any{inner, inner}, "n": 4,
+	})
+	require.NoError(t, err)
+
+	var got struct {
+		N int `avro:"n"`
+	}
+	require.NoError(t, avro.Unmarshal(schema, data, &got))
+	assert.Equal(t, 4, got.N)
+}
+
+// A value pays for the records without data in it with all of its bytes, those
+// after them too, and only what it cannot pay for counts against the stream.
+func TestDecoder_RecordsWithoutDataInAStream(t *testing.T) {
+	stream := func(marks, values int) (read int, err error) {
+		fields := `{"name":"mark0","type":{"type":"record","name":"mark","fields":[]}},`
+		for i := 1; i < marks; i++ {
+			fields += fmt.Sprintf(`{"name":"mark%d","type":"mark"},`, i)
+		}
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[`+fields+`{"name":"n","type":"int"}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+
+		dec := avro.NewDecoderForSchema(schema, bytes.NewReader(bytes.Repeat([]byte{2}, values)))
+		for ; read < values; read++ {
+			var got any
+			if err := dec.Decode(&got); err != nil {
+				return read, err
+			}
+		}
+		return read, nil
+	}
+
+	_, err := stream(8, 5000)
+	assert.NoError(t, err)
+
+	// The byte of each value pays for eight.
+	read, err := stream(10, 5000)
+	assert.ErrorContains(t, err, "take no bytes")
+	assert.Equal(t, 1024/2-4, read)
 }

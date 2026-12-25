@@ -8,6 +8,10 @@ import (
 )
 
 func createDefaultDecoder(d *decoderContext, field *Field, typ reflect2.Type) ValDecoder {
+	key := fieldKey{field: field, rtype: typ.RType()}
+	if dec, ok := d.defaults[key]; ok {
+		return dec
+	}
 	cfg := d.cfg
 	fn := func(def any) ([]byte, error) {
 		defaultType := reflect2.TypeOf(def)
@@ -32,14 +36,26 @@ func createDefaultDecoder(d *decoderContext, field *Field, typ reflect2.Type) Va
 		return data, nil
 	}
 
-	b, err := field.encodeDefault(fn)
+	var (
+		b   []byte
+		err error
+	)
+	if cfg.typeConverters.HasAny() {
+		// The field keeps the bytes of its default for every Config. What type
+		// converters make of it is for theirs alone.
+		b, err = fn(field.Default())
+	} else {
+		b, err = field.encodeDefault(fn)
+	}
 	if err != nil {
 		return &errorDecoder{err: fmt.Errorf("decode default: %w", err)}
 	}
-	return &defaultDecoder{
+	dec := &defaultDecoder{
 		data:    b,
 		decoder: decoderOfType(d, field.Type(), typ),
 	}
+	d.defaults[key] = dec
+	return dec
 }
 
 type defaultDecoder struct {

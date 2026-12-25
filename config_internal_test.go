@@ -5,6 +5,7 @@ import (
 
 	"github.com/modern-go/reflect2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfig_Freeze(t *testing.T) {
@@ -66,9 +67,9 @@ func TestConfig_ReusesDecoders_WithWriterFingerprint(t *testing.T) {
 	cfg := api.(*frozenConfig)
 
 	schema1 := MustParse(sch)
-	schema2 := MustParse(sch)
-	fp := [32]byte{1, 2, 3}
-	schema2.(*RecordSchema).writerFingerprint = &fp
+	writer := MustParse(`{"type": "record", "name": "test", "fields" : [{"name": "a", "type": "long"}]}`)
+	schema2, err := NewSchemaCompatibility().Resolve(MustParse(sch), writer)
+	require.NoError(t, err)
 
 	dec1 := cfg.DecoderOf(schema1, typ)
 	dec2 := cfg.DecoderOf(schema2, typ)
@@ -94,13 +95,40 @@ func TestConfig_ReusesDecoders_WithEnum(t *testing.T) {
 	schema1 := MustParse(sch)
 	schema2 := MustParse(sch)
 	schema2.(*EnumSchema).encodedSymbols = []string{"foo", "bar"}
-	fp := schema1.Fingerprint()
-	schema2.(*EnumSchema).writerFingerprint = &fp
 
 	dec1 := cfg.DecoderOf(schema1, typ)
 	dec2 := cfg.DecoderOf(schema2, typ)
 
 	assert.NotSame(t, dec1, dec2)
+}
+
+func TestConfig_ReusesDecoders_OfResolvedSchemas(t *testing.T) {
+	record := func(fields string) string {
+		return `{"type":"record","name":"test","fields":[` + fields + `]}`
+	}
+	// The field's type names test and does not define it.
+	part := func(def string) Schema {
+		schema, err := ParseWithCache(`{"type":"record","name":"whole","fields":[
+			{"name":"def","type":`+def+`},{"name":"part","type":{"type":"array","items":"test"}}]}`, "", &SchemaCache{})
+		require.NoError(t, err)
+		return schema.(*RecordSchema).Fields()[1].Type()
+	}
+	const long, float = `{"name":"a","type":"long"}`, `{"name":"a","type":"float"}`
+	const double, note = `{"name":"a","type":"double"}`, `,{"name":"b","type":"string"}`
+
+	cfg := Config{}.Freeze().(*frozenConfig)
+	decoder := func(reader, writer string) ValDecoder {
+		// Both are parsed anew, as a program does that reads a writer's
+		// schema with every message.
+		resolved, err := NewSchemaCompatibility().Resolve(part(record(reader)), part(record(writer)))
+		require.NoError(t, err)
+		return cfg.DecoderOf(resolved, reflect2.TypeOfPtr(&[]map[string]any{}))
+	}
+
+	first := decoder(double, long+note)
+	assert.Same(t, first, decoder(double, long+note), "the same reader and writer again")
+	assert.NotSame(t, first, decoder(double, float+note), "a writer whose number is a float")
+	assert.NotSame(t, first, decoder(double+note, long+note), "a reader that has the field b")
 }
 
 func TestConfig_DisableCache_DoesNotReuseDecoders(t *testing.T) {

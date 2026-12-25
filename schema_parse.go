@@ -81,7 +81,7 @@ func ParseBytesWithCache(schema []byte, namespace string, cache *SchemaCache) (S
 	internalCache := &SchemaCache{}
 	internalCache.AddAll(cache)
 
-	seen := newSeenCache()
+	seen := newSeenCache(len(schema))
 	s, err := parseType(namespace, parsed, seen, internalCache)
 	if err != nil {
 		return nil, err
@@ -147,6 +147,9 @@ func parsePrimitiveType(namespace, s string, seen seenCache, cache *SchemaCache)
 
 	default:
 		name := fullName(namespace, s)
+		if err := seen.expansion.take(int64(len(name))); err != nil {
+			return nil, err
+		}
 		schema := cache.Get(name)
 		if schema != nil {
 			seen.fromCache(name, schema)
@@ -277,6 +280,9 @@ func parseRecord(typ Type, namespace string, m map[string]any, seen seenCache, c
 	if !slices.Contains(meta.Keys, "fields") {
 		return nil, errors.New("avro: record must have an array of fields")
 	}
+	if err := seen.takeNames(r.Namespace, r.Name, r.Aliases); err != nil {
+		return nil, err
+	}
 	fields := make([]*Field, len(r.Fields))
 
 	var (
@@ -362,6 +368,7 @@ func parseField(namespace string, m map[string]any, seen seenCache, cache *Schem
 
 	field, err := NewField(f.Name, typ,
 		WithDefault(f.Default), WithAliases(f.Aliases), WithDoc(f.Doc), WithOrder(f.Order), WithProps(f.Props),
+		withSeen(seen),
 	)
 	if err != nil {
 		return nil, err
@@ -397,6 +404,9 @@ func parseEnum(namespace string, m map[string]any, seen seenCache, cache *Schema
 		e.Namespace = namespace
 	}
 
+	if err := seen.takeNames(e.Namespace, e.Name, e.Aliases); err != nil {
+		return nil, err
+	}
 	enum, err := NewEnumSchema(e.Name, e.Namespace, e.Symbols,
 		WithDefault(e.Default), WithAliases(e.Aliases), WithDoc(e.Doc), WithProps(e.Props),
 	)
@@ -556,6 +566,9 @@ func parseFixed(namespace string, m map[string]any, seen seenCache, cache *Schem
 		}
 	}
 
+	if err := seen.takeNames(f.Namespace, f.Name, f.Aliases); err != nil {
+		return nil, err
+	}
 	fixed, err := NewFixedSchema(f.Name, f.Namespace, f.Size, logical, WithAliases(f.Aliases), WithProps(f.Props))
 	if err != nil {
 		return nil, err
@@ -710,15 +723,32 @@ func derefSchema(schema Schema, earlier map[Schema]struct{}) (Schema, error) {
 }
 
 // seenCache holds what one parse has met: the names and aliases it defined,
-// which may not repeat, and the schemas it took from the cache that were
-// there before it began (see derefSchema). Its copies share both.
+// which may not repeat, the schemas it took from the cache that were there
+// before it began (see derefSchema), and what more its text may stand for. Its
+// copies share them.
 type seenCache struct {
-	names   map[string]struct{}
-	earlier map[Schema]struct{}
+	names     map[string]struct{}
+	earlier   map[Schema]struct{}
+	expansion *expansion
 }
 
-func newSeenCache() seenCache {
-	return seenCache{names: map[string]struct{}{}, earlier: map[Schema]struct{}{}}
+// newSeenCache returns what a parse of size bytes of text begins with.
+func newSeenCache(size int) seenCache {
+	return seenCache{
+		names:     map[string]struct{}{},
+		earlier:   map[Schema]struct{}{},
+		expansion: &expansion{left: maxExpansion + expansionPerByte*int64(size)},
+	}
+}
+
+// takeNames counts the full names of a type and of its aliases.
+func (c seenCache) takeNames(namespace, name string, aliases []string) error {
+	prefix := int64(max(len(namespace), strings.LastIndexByte(name, '.')) + 1)
+	size := prefix + int64(len(name))
+	for _, alias := range aliases {
+		size += prefix + int64(len(alias))
+	}
+	return c.expansion.take(size)
 }
 
 func (c seenCache) Add(name string) error {
@@ -781,6 +811,34 @@ func definesName(schema Schema, name string) bool {
 	}
 	named, ok := schema.(NamedSchema)
 	return ok && named.FullName() == name
+}
+
+// A schema can stand for much more than its text: each name takes over the
+// namespace around it, and the default of a record those of the fields it
+// leaves out. A text of a few kilobytes could so take gigabytes. What a schema
+// stands for may take maxExpansion bytes, and expansionPerByte more for each
+// byte of its text, which is far more than schemas in use take.
+const (
+	maxExpansion     = 16 << 20
+	expansionPerByte = 8
+)
+
+var errExpansion = errors.New("avro: the schema's names and defaults take too much when written in full")
+
+// expansion is how many more bytes a schema may stand for.
+type expansion struct {
+	left int64
+}
+
+func (e *expansion) take(size int64) error {
+	if e == nil {
+		return nil
+	}
+	e.left -= size
+	if e.left < 0 {
+		return errExpansion
+	}
+	return nil
 }
 
 func logicalTypeProperty(props map[string]any) string {

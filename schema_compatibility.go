@@ -1,29 +1,42 @@
 package avro
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 )
 
-type recursionError struct{}
-
-func (e recursionError) Error() string {
-	return ""
-}
-
+// compatKey is a pair of named schemas that one operation has compared. It
+// holds the schemas and not their fingerprints: a schema can hold two versions
+// of a type that differ only in what a fingerprint leaves out, such as a
+// default or an alias, and that decides which writers each can read.
 type compatKey struct {
-	reader [32]byte
-	writer [32]byte
+	reader NamedSchema
+	writer NamedSchema
 }
 
 // SchemaCompatibility determines the compatibility of schemas.
 type SchemaCompatibility struct{}
 
+// comparison is whether a type of the writer can be read as one of the reader.
+// A type that holds itself needs the answer that it is part of. So each
+// comparison is taken to succeed until it is found to fail, and then fails
+// those that need it.
+type comparison struct {
+	err error
+	// users are the comparisons that need this one.
+	users []*comparison
+	// next is set if the reader has a union for the writer's type. It compares
+	// the next type of it that may do, or fails the comparison if none is left.
+	next func()
+}
+
 // compatibilityOperation holds state that must not cross top-level operations.
 type compatibilityOperation struct {
 	SchemaCompatibility
-	cache map[compatKey]error
+	cache map[compatKey]*comparison
+	// todo is what is left to do. It waits here, as schemas can lead from one
+	// pair of types to the next through all of them, too many for the stack.
+	todo []func()
 }
 
 // NewSchemaCompatibility creates a new schema compatibility instance.
@@ -33,32 +46,43 @@ func NewSchemaCompatibility() *SchemaCompatibility {
 
 // Compatible determines the compatibility if the reader and writer schemas.
 func (c *SchemaCompatibility) Compatible(reader, writer Schema) error {
-	op := compatibilityOperation{cache: make(map[compatKey]error)}
+	op := compatibilityOperation{cache: make(map[compatKey]*comparison)}
 	return op.compatible(reader, writer)
 }
 
 func (c *compatibilityOperation) compatible(reader, writer Schema) error {
-	key := compatKey{reader: reader.Fingerprint(), writer: writer.Fingerprint()}
-	if err, ok := c.cache[key]; ok {
-		if _, ok := err.(recursionError); ok {
-			// Break the recursion here.
-			return nil
-		}
-
-		return err
+	answer := &comparison{}
+	c.compare(reader, writer, answer)
+	for len(c.todo) > 0 && answer.err == nil {
+		do := c.todo[0]
+		c.todo = c.todo[1:]
+		do()
 	}
-
-	c.cache[key] = recursionError{}
-	err := c.match(reader, writer)
-	if err != nil {
-		// We dont want to pay the cost of fmt.Errorf every time
-		err = errors.New(err.Error())
-	}
-	c.cache[key] = err
-	return err
+	return answer.err
 }
 
-func (c *compatibilityOperation) match(reader, writer Schema) error {
+// fail fails answer, and then those that need it.
+func (c *compatibilityOperation) fail(answer *comparison, err error) {
+	if answer.err != nil {
+		return
+	}
+
+	answer.err = err
+	for _, user := range answer.users {
+		if user.next != nil {
+			c.todo = append(c.todo, user.next)
+			continue
+		}
+		c.todo = append(c.todo, func() { c.fail(user, err) })
+	}
+}
+
+// compare compares reader with writer for user, which needs them to fit.
+func (c *compatibilityOperation) compare(reader, writer Schema, user *comparison) {
+	if user.err != nil {
+		return
+	}
+
 	// If the schema is a reference, get the actual schema
 	if reader.Type() == Ref {
 		reader = reader.(*RefSchema).Schema()
@@ -67,13 +91,42 @@ func (c *compatibilityOperation) match(reader, writer Schema) error {
 		writer = writer.(*RefSchema).Schema()
 	}
 
+	// Only a named schema can be met again, through a reference to it.
+	r, _ := reader.(NamedSchema)
+	w, _ := writer.(NamedSchema)
+	if !ownNamed(r) || !ownNamed(w) {
+		if err := c.match(reader, writer, user); err != nil {
+			c.fail(user, err)
+		}
+		return
+	}
+
+	key := compatKey{reader: r, writer: w}
+	pair, ok := c.cache[key]
+	if !ok {
+		pair = &comparison{}
+		c.cache[key] = pair
+		c.todo = append(c.todo, func() {
+			if err := c.match(reader, writer, pair); err != nil {
+				c.fail(pair, err)
+			}
+		})
+	}
+	if pair.err != nil {
+		c.fail(user, pair.err)
+		return
+	}
+	pair.users = append(pair.users, user)
+}
+
+// match returns why reader and writer do not fit, if they show it themselves.
+// It compares the types that they hold for user.
+func (c *compatibilityOperation) match(reader, writer Schema, user *comparison) error {
 	if reader.Type() != writer.Type() {
 		if writer.Type() == Union {
 			// Reader must be compatible with all types in writer
 			for _, schema := range writer.(*UnionSchema).Types() {
-				if err := c.compatible(reader, schema); err != nil {
-					return err
-				}
+				c.compare(reader, schema, user)
 			}
 
 			return nil
@@ -81,15 +134,26 @@ func (c *compatibilityOperation) match(reader, writer Schema) error {
 
 		if reader.Type() == Union {
 			// Writer must be compatible with at least one reader schema
-			var err error
-			for _, schema := range reader.(*UnionSchema).Types() {
-				err = c.compatible(schema, writer)
-				if err == nil {
-					return nil
+			types := c.candidates(reader.(*UnionSchema), writer)
+			choice := &comparison{users: []*comparison{user}}
+			choice.next = func() {
+				if user.err != nil {
+					return
 				}
+				if len(types) == 0 {
+					choice.next = nil
+					c.fail(choice, fmt.Errorf("reader union lacking writer schema %s", writer.Type()))
+					return
+				}
+				// Most often the first one does. The others can be many, and to
+				// compare them takes time in proportion to all that they hold.
+				schema := types[0]
+				types = types[1:]
+				c.compare(schema, writer, &comparison{users: []*comparison{choice}})
 			}
+			choice.next()
 
-			return fmt.Errorf("reader union lacking writer schema %s", writer.Type())
+			return nil
 		}
 
 		switch writer.Type() {
@@ -124,10 +188,10 @@ func (c *compatibilityOperation) match(reader, writer Schema) error {
 
 	switch reader.Type() {
 	case Array:
-		return c.compatible(reader.(*ArraySchema).Items(), writer.(*ArraySchema).Items())
+		c.compare(reader.(*ArraySchema).Items(), writer.(*ArraySchema).Items(), user)
 
 	case Map:
-		return c.compatible(reader.(*MapSchema).Values(), writer.(*MapSchema).Values())
+		c.compare(reader.(*MapSchema).Values(), writer.(*MapSchema).Values(), user)
 
 	case Fixed:
 		r := reader.(*FixedSchema)
@@ -164,26 +228,48 @@ func (c *compatibilityOperation) match(reader, writer Schema) error {
 			return err
 		}
 
-		if err := c.checkRecordFields(r, w); err != nil {
+		if err := c.checkRecordFields(r, w, user); err != nil {
 			return err
 		}
 
 	case Union:
 		for _, schema := range writer.(*UnionSchema).Types() {
-			if err := c.compatible(reader, schema); err != nil {
-				return err
-			}
+			c.compare(reader, schema, user)
 		}
 	}
 
 	return nil
 }
 
-func (c *SchemaCompatibility) checkSchemaName(reader, writer NamedSchema) error {
-	if reader.Name() != writer.Name() {
-		if slices.Contains(reader.Aliases(), writer.FullName()) {
-			return nil
+// candidates returns the types of a reader's union that writer may fit, by
+// their kinds and names. Two unions of thousands of types make millions of
+// pairs, too many to keep a comparison for each.
+func (c *SchemaCompatibility) candidates(reader *UnionSchema, writer Schema) []Schema {
+	var types []Schema
+	for _, schema := range reader.types {
+		if schema.Type() == Ref {
+			schema = schema.(*RefSchema).Schema()
 		}
+		if schema.Type() != writer.Type() {
+			if isPromotable(writer.Type(), schema.Type()) {
+				types = append(types, schema)
+			}
+			continue
+		}
+		named, ok := schema.(NamedSchema)
+		if !ok || c.namesMatch(named, writer.(NamedSchema)) {
+			types = append(types, schema)
+		}
+	}
+	return types
+}
+
+func (c *SchemaCompatibility) namesMatch(reader, writer NamedSchema) bool {
+	return reader.Name() == writer.Name() || slices.Contains(reader.Aliases(), writer.FullName())
+}
+
+func (c *SchemaCompatibility) checkSchemaName(reader, writer NamedSchema) error {
+	if !c.namesMatch(reader, writer) {
 		return fmt.Errorf("reader schema %s and writer schema %s  names do not match", reader.FullName(), writer.FullName())
 	}
 
@@ -226,54 +312,52 @@ func (c *SchemaCompatibility) identicalEnumSymbols(reader, writer *EnumSchema) b
 	return true
 }
 
-func (c *compatibilityOperation) checkRecordFields(reader, writer *RecordSchema) error {
+func (c *compatibilityOperation) checkRecordFields(reader, writer *RecordSchema, user *comparison) error {
+	written := make(map[*Field][]*Field, len(reader.fields))
+	for i, field := range readerFields(reader, writer) {
+		written[field] = append(written[field], writer.fields[i])
+	}
 	for _, field := range reader.Fields() {
-		f, ok := c.getField(writer.Fields(), field, func(gfo *getFieldOptions) {
-			gfo.fieldAlias = true
-		})
-		if !ok {
-			if field.HasDefault() {
-				continue
-			}
-
+		if len(written[field]) == 0 && !field.HasDefault() {
 			return fmt.Errorf("reader field %s is missing in writer schema and has no default", field.Name())
 		}
-
-		if err := c.compatible(field.Type(), f.Type()); err != nil {
-			return err
+		for _, f := range written[field] {
+			c.compare(field.Type(), f.Type(), user)
 		}
 	}
 
 	return nil
 }
 
-type getFieldOptions struct {
-	fieldAlias bool
-	elemAlias  bool
-}
-
-func (c *SchemaCompatibility) getField(a []*Field, f *Field, optFns ...func(*getFieldOptions)) (*Field, bool) {
-	opt := getFieldOptions{}
-	for _, fn := range optFns {
-		fn(&opt)
+// readerFields returns, for each field of writer, the field of reader that is
+// read from it, or nil: the first with its name, or with its name as an alias.
+// An alias is for a writer that does not know the field's own name, so it does
+// not count if the writer has a field of that name.
+func readerFields(reader, writer *RecordSchema) []*Field {
+	written := make(map[string]struct{}, len(writer.fields))
+	for _, f := range writer.fields {
+		written[f.name] = struct{}{}
 	}
-	for _, field := range a {
-		if field.Name() == f.Name() {
-			return field, true
-		}
-		if opt.fieldAlias {
-			if slices.Contains(f.Aliases(), field.Name()) {
-				return field, true
-			}
-		}
-		if opt.elemAlias {
-			if slices.Contains(field.Aliases(), f.Name()) {
-				return field, true
-			}
+	from := make(map[string]*Field, len(reader.fields))
+	add := func(name string, f *Field) {
+		if _, ok := from[name]; !ok {
+			from[name] = f
 		}
 	}
-
-	return nil, false
+	for _, f := range reader.fields {
+		add(f.name, f)
+		if _, ok := written[f.name]; ok {
+			continue
+		}
+		for _, alias := range f.aliases {
+			add(alias, f)
+		}
+	}
+	fields := make([]*Field, len(writer.fields))
+	for i, f := range writer.fields {
+		fields[i] = from[f.name]
+	}
+	return fields
 }
 
 // Resolve returns a composite schema that allows decoding data written by the writer schema,
@@ -281,30 +365,32 @@ func (c *SchemaCompatibility) getField(a []*Field, f *Field, optFns ...func(*get
 //
 // It fails if the writer and reader schemas are not compatible.
 func (c *SchemaCompatibility) Resolve(reader, writer Schema) (Schema, error) {
-	op := compatibilityOperation{cache: make(map[compatKey]error)}
+	op := compatibilityOperation{cache: make(map[compatKey]*comparison)}
 	if err := op.compatible(reader, writer); err != nil {
 		return nil, err
 	}
 
-	schema, _, err := op.resolve(reader, writer, resolution{})
-	return schema, err
+	return op.resolve(reader, writer, &resolution{
+		types:  make(map[compatKey]NamedSchema),
+		absent: make(map[*Field]*Field),
+	})
 }
 
-// resolution holds the pairs of reader and writer records resolve has met.
-// A recursive schema meets a record again inside itself, and resolving it
-// afresh there would never end; it refers to the record being resolved
-// instead, as a parsed schema refers to a named type it has defined.
-type resolution map[[2]*RecordSchema]*resolvedRecord
-
-type resolvedRecord struct {
-	schema *RecordSchema
-	// resolved is whether the record differs from the reader's; false until
-	// its fields are resolved.
-	resolved bool
+// resolution holds what resolve has made so far.
+type resolution struct {
+	// types holds what became of each pair of records, and of enums. A
+	// recursive schema meets a record again inside itself, and resolving it
+	// afresh there would never end; it refers to the record being resolved
+	// instead, as a parsed schema refers to a named type it has defined.
+	types map[compatKey]NamedSchema
+	// absent holds, for each field of the reader that a record of the writer
+	// lacks, the field that takes the default instead. It is the same for all
+	// such records, of which a writer can have many for one of the reader.
+	absent map[*Field]*Field
 }
 
 // resolve requires the reader's schema to be already compatible with the writer's.
-func (c *compatibilityOperation) resolve(reader, writer Schema, res resolution) (schema Schema, resolved bool, err error) {
+func (c *compatibilityOperation) resolve(reader, writer Schema, res *resolution) (Schema, error) {
 	if reader.Type() == Ref {
 		reader = reader.(*RefSchema).Schema()
 	}
@@ -312,178 +398,138 @@ func (c *compatibilityOperation) resolve(reader, writer Schema, res resolution) 
 		writer = writer.(*RefSchema).Schema()
 	}
 
+	if writer.Type() == Union {
+		schemas := make([]Schema, 0)
+		for _, schema := range writer.(*UnionSchema).Types() {
+			sch, err := c.resolve(reader, schema, res)
+			if err != nil {
+				return nil, err
+			}
+			schemas = append(schemas, sch)
+		}
+		// Do not use NewUnionSchema: resolved unions follow writer positions, so
+		// different writer branches can resolve to the same reader type.
+		return &UnionSchema{types: schemas}, nil
+	}
+
 	if writer.Type() != reader.Type() {
 		if reader.Type() == Union {
-			for _, schema := range reader.(*UnionSchema).Types() {
-				// Compatibility is not guaranteed for every Union reader schema.
-				// Therefore, we need to check compatibility in every iteration.
-				if err := c.compatible(schema, writer); err != nil {
+			// One of them fits, as reader does, so there is no need to compare the
+			// last. Most often it is the only one, and to compare what it holds
+			// again at each level of unions within each other would take time in
+			// proportion to the square of the levels.
+			types := c.candidates(reader.(*UnionSchema), writer)
+			for i, schema := range types {
+				if i < len(types)-1 && c.compatible(schema, writer) != nil {
 					continue
 				}
-				sch, _, err := c.resolve(schema, writer, res)
-				if err != nil {
-					continue
-				}
-				return sch, true, nil
+				return c.resolve(schema, writer, res)
 			}
 
-			return nil, false, fmt.Errorf("reader union lacking writer schema %s", writer.Type())
-		}
-
-		if writer.Type() == Union {
-			schemas := make([]Schema, 0)
-			for _, schema := range writer.(*UnionSchema).Types() {
-				sch, _, err := c.resolve(reader, schema, res)
-				if err != nil {
-					return nil, false, err
-				}
-				schemas = append(schemas, sch)
-			}
-			// Resolved unions follow writer positions, so different writer branches
-			// can resolve to the same reader type.
-			fp := writer.Fingerprint()
-			s := &UnionSchema{
-				cacheFingerprinter: cacheFingerprinter{writerFingerprint: &fp},
-				types:              schemas,
-			}
-			return s, true, nil
+			return nil, fmt.Errorf("reader union lacking writer schema %s", writer.Type())
 		}
 
 		if isPromotable(writer.Type(), reader.Type()) {
-			r := NewPrimitiveSchema(reader.Type(), reader.(*PrimitiveSchema).Logical(),
-				withWriterFingerprint(writer.Fingerprint()),
-			)
+			r := NewPrimitiveSchema(reader.Type(), reader.(*PrimitiveSchema).Logical())
 			r.encodedType = writer.Type()
-			return r, true, nil
+			return r, nil
 		}
 
-		return nil, false, fmt.Errorf("failed to resolve composite schema for %s and %s", reader.Type(), writer.Type())
+		return nil, fmt.Errorf("failed to resolve composite schema for %s and %s", reader.Type(), writer.Type())
 	}
 
-	if isNative(writer.Type()) {
-		return reader, false, nil
+	if isNative(writer.Type()) || writer.Type() == Fixed {
+		return reader, nil
 	}
 
 	if writer.Type() == Enum {
-		r := reader.(*EnumSchema)
-		w := writer.(*EnumSchema)
-		if err = c.checkEnumSymbols(r, w); err != nil {
-			if r.HasDefault() {
-				enum, _ := NewEnumSchema(r.Name(), r.Namespace(), r.Symbols(),
-					WithAliases(r.Aliases()),
-					WithDefault(r.Default()),
-					withWriterFingerprint(w.Fingerprint()),
-				)
-				enum.encodedSymbols = w.Symbols()
-				return enum, true, nil
-			}
-			return nil, false, err
-		}
-		if !c.identicalEnumSymbols(r, w) {
-			enum, _ := NewEnumSchema(r.Name(), r.Namespace(), r.Symbols(),
-				WithAliases(r.Aliases()),
-				WithDefault(r.Default()),
-				withWriterFingerprint(w.Fingerprint()),
-			)
-			enum.encodedSymbols = w.Symbols()
-			return enum, true, nil
-		}
-		return reader, false, nil
-	}
-
-	if writer.Type() == Fixed {
-		return reader, false, nil
-	}
-
-	if writer.Type() == Union {
-		schemas := make([]Schema, 0)
-		for _, s := range writer.(*UnionSchema).Types() {
-			sch, resolv, err := c.resolve(reader, s, res)
-			if err != nil {
-				return nil, false, err
-			}
-			schemas = append(schemas, sch)
-			resolved = resolv || resolved
-		}
-		// Do not use NewUnionSchema: duplicate reader types at distinct writer
-		// positions are required for resolution and are not public input here.
-		s := &UnionSchema{types: schemas}
-		if resolved {
-			fp := writer.Fingerprint()
-			s.writerFingerprint = &fp
-		}
-		return s, resolved, nil
+		return c.resolveEnum(reader.(*EnumSchema), writer.(*EnumSchema), res)
 	}
 
 	if writer.Type() == Array {
-		schema, resolved, err = c.resolve(reader.(*ArraySchema).Items(), writer.(*ArraySchema).Items(), res)
+		schema, err := c.resolve(reader.(*ArraySchema).Items(), writer.(*ArraySchema).Items(), res)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		return NewArraySchema(schema, withWriterFingerprintIfResolved(writer.Fingerprint(), resolved)), resolved, nil
+		return NewArraySchema(schema), nil
 	}
 
 	if writer.Type() == Map {
-		schema, resolved, err = c.resolve(reader.(*MapSchema).Values(), writer.(*MapSchema).Values(), res)
+		schema, err := c.resolve(reader.(*MapSchema).Values(), writer.(*MapSchema).Values(), res)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		return NewMapSchema(schema, withWriterFingerprintIfResolved(writer.Fingerprint(), resolved)), resolved, nil
+		return NewMapSchema(schema), nil
 	}
 
 	if writer.Type() == Record {
 		return c.resolveRecord(reader, writer, res)
 	}
 
-	return nil, false, fmt.Errorf("failed to resolve composite schema for %s and %s", reader.Type(), writer.Type())
+	return nil, fmt.Errorf("failed to resolve composite schema for %s and %s", reader.Type(), writer.Type())
 }
 
-func (c *compatibilityOperation) resolveRecord(reader, writer Schema, res resolution) (Schema, bool, error) {
+func (c *compatibilityOperation) resolveEnum(reader, writer *EnumSchema, res *resolution) (Schema, error) {
+	key := compatKey{reader: reader, writer: writer}
+	if enum, ok := res.types[key]; ok {
+		return enum, nil
+	}
+
+	if err := c.checkEnumSymbols(reader, writer); err != nil && !reader.HasDefault() {
+		return nil, err
+	}
+	enum := reader
+	if !c.identicalEnumSymbols(reader, writer) {
+		enum, _ = NewEnumSchema(reader.Name(), reader.Namespace(), reader.Symbols(),
+			WithAliases(reader.Aliases()),
+			WithDefault(reader.Default()),
+		)
+		enum.encodedSymbols = writer.Symbols()
+	}
+	res.types[key] = enum
+	return enum, nil
+}
+
+func (c *compatibilityOperation) resolveRecord(reader, writer Schema, res *resolution) (Schema, error) {
 	w := writer.(*RecordSchema)
 	r := reader.(*RecordSchema)
 
-	key := [2]*RecordSchema{r, w}
-	if prev, ok := res[key]; ok {
-		return NewRefSchema(prev.schema), prev.resolved, nil
+	key := compatKey{reader: r, writer: w}
+	if rec, ok := res.types[key]; ok {
+		return NewRefSchema(rec), nil
 	}
 	// The record exists before its fields, so that they can refer to it.
 	// Nothing reads its fingerprint until resolve returns.
 	rec, err := NewRecordSchema(r.Name(), r.Namespace(), nil, WithAliases(r.Aliases()))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	entry := &resolvedRecord{schema: rec}
-	res[key] = entry
+	res.types[key] = rec
 
 	fields := make([]*Field, 0)
 	seen := make(map[string]struct{})
+	read := readerFields(r, w)
 
-	var resolved bool
-	for _, wf := range w.Fields() {
-		rf, ok := c.getField(r.Fields(), wf, func(gfo *getFieldOptions) {
-			gfo.elemAlias = true
-		})
-		if !ok {
+	for i, wf := range w.Fields() {
+		rf := read[i]
+		if rf == nil {
 			// The field was not found in the reader schema, it should be ignored.
 			f, _ := NewField(wf.Name(), wf.Type(), WithAliases(wf.aliases), WithOrder(wf.order))
 			f.def = wf.def
 			f.hasDef = wf.hasDef
 			f.action = FieldIgnore
 			fields = append(fields, f)
-
-			resolved = true
 			continue
 		}
 
-		ft, resolv, err := c.resolve(rf.Type(), wf.Type(), res)
+		ft, err := c.resolve(rf.Type(), wf.Type(), res)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		f, _ := NewField(rf.Name(), ft, WithAliases(rf.aliases), WithOrder(rf.order))
 		f.def = rf.def
 		f.hasDef = rf.hasDef
 		fields = append(fields, f)
-		resolved = resolv || resolved
 
 		seen[rf.Name()] = struct{}{}
 	}
@@ -497,22 +543,19 @@ func (c *compatibilityOperation) resolveRecord(reader, writer Schema, res resolu
 		// The schemas are already known to be compatible, so there must be a default on
 		// the field in the writer. Use the default.
 
-		f, _ := NewField(rf.Name(), rf.Type(), WithAliases(rf.aliases), WithOrder(rf.order))
-		f.def = rf.def
-		f.hasDef = rf.hasDef
-		f.action = FieldSetDefault
+		f, ok := res.absent[rf]
+		if !ok {
+			f, _ = NewField(rf.Name(), rf.Type(), WithAliases(rf.aliases), WithOrder(rf.order))
+			f.def = rf.def
+			f.hasDef = rf.hasDef
+			f.action = FieldSetDefault
+			res.absent[rf] = f
+		}
 		fields = append(fields, f)
-
-		resolved = true
 	}
 
 	rec.fields = fields
-	if resolved {
-		fp := writer.Fingerprint()
-		rec.writerFingerprint = &fp
-	}
-	entry.resolved = resolved
-	return rec, resolved, nil
+	return rec, nil
 }
 
 func isNative(typ Type) bool {

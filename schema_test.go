@@ -621,6 +621,20 @@ func TestRecordSchema_WithAliasReference(t *testing.T) {
 	assert.Equal(t, s.Fingerprint(), s.(*avro.RecordSchema).Fields()[1].Type().Fingerprint())
 }
 
+func TestRecordSchema_EnumDefaults(t *testing.T) {
+	parse := func(a, b string) error {
+		_, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[
+			{"name":"a","type":{"type":"enum","name":"A","symbols":["ONE","TWO"]},"default":"`+a+`"},
+			{"name":"b","type":{"type":"array","items":{"type":"enum","name":"B","symbols":["THREE"]}},"default":["`+b+`","THREE"]},
+			{"name":"c","type":"A","default":"TWO"}]}`, "", &avro.SchemaCache{})
+		return err
+	}
+
+	assert.NoError(t, parse("ONE", "THREE"))
+	assert.Error(t, parse("THREE", "THREE"))
+	assert.Error(t, parse("ONE", "ONE"))
+}
+
 func TestEnumSchema(t *testing.T) {
 	tests := []struct {
 		name        string

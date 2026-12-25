@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/big"
 	"reflect"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -122,7 +123,13 @@ func (r *Reader) ReadVal(schema Schema, obj any) {
 		r.ReportError("ReadVal", "can not read into nil")
 		return
 	}
-	decoder := r.cfg.getDecoderFromCache(schema.CacheFingerprint(), reflect2.RTypeOf(obj))
+	var identity [32]byte
+	if r.cfg.typeConverters.HasAny() {
+		identity = convertedIdentity(schema)
+	} else {
+		identity = schema.CacheFingerprint()
+	}
+	decoder := r.cfg.getDecoderFromCache(identity, reflect2.RTypeOf(obj))
 	if decoder == nil {
 		typ := reflect2.TypeOf(obj)
 		if typ.Kind() != reflect.Pointer {
@@ -143,7 +150,13 @@ func (r *Reader) ReadVal(schema Schema, obj any) {
 
 // WriteVal writes the Avro encoding of obj.
 func (w *Writer) WriteVal(schema Schema, val any) {
-	encoder := w.cfg.getEncoderFromCache(schema.CacheFingerprint(), reflect2.RTypeOf(val))
+	var identity [32]byte
+	if w.cfg.typeConverters.HasAny() {
+		identity = convertedIdentity(schema)
+	} else {
+		identity = schema.CacheFingerprint()
+	}
+	encoder := w.cfg.getEncoderFromCache(identity, reflect2.RTypeOf(val))
 	if encoder == nil {
 		typ := reflect2.TypeOf(val)
 		encoder = w.cfg.EncoderOf(schema, typ)
@@ -151,16 +164,45 @@ func (w *Writer) WriteVal(schema Schema, val any) {
 	encoder.Encode(reflect2.PtrOf(val), w)
 }
 
+// identity returns what c finds the codecs of schema by. ReadVal and WriteVal
+// find it without this call, which would cost each small value up to a tenth
+// of its time.
+func (c *frozenConfig) identity(schema Schema) [32]byte {
+	if c.typeConverters.HasAny() {
+		return convertedIdentity(schema)
+	}
+	return schema.CacheFingerprint()
+}
+
+// convertedIdentity is the CacheFingerprint of schema for a Config with type
+// converters.
+func convertedIdentity(schema Schema) [32]byte {
+	ref, isRef := schema.(*RefSchema)
+	if isRef {
+		schema = ref.Schema()
+	}
+	s, ok := schema.(interface{ convertedFingerprint(schema Schema) [32]byte })
+	if !ok {
+		return schema.CacheFingerprint()
+	}
+	ident := s.convertedFingerprint(schema)
+	if isRef {
+		// Converters apply to a type, and not to a reference to it.
+		ident[0] = ^ident[0]
+	}
+	return ident
+}
+
 func (c *frozenConfig) DecoderOf(schema Schema, typ reflect2.Type) ValDecoder {
-	rtype := typ.RType()
-	decoder := c.getDecoderFromCache(schema.CacheFingerprint(), rtype)
+	identity, rtype := c.identity(schema), typ.RType()
+	decoder := c.getDecoderFromCache(identity, rtype)
 	if decoder != nil {
 		return decoder
 	}
 
 	ptrType := typ.(*reflect2.UnsafePtrType)
 	decoder = decoderOfType(newDecoderContext(c), schema, ptrType.Elem())
-	c.addDecoderToCache(schema.CacheFingerprint(), rtype, decoder)
+	c.addDecoderToCache(identity, rtype, decoder)
 	return decoder
 }
 
@@ -180,29 +222,74 @@ func (d *deferEncoder) Encode(ptr unsafe.Pointer, w *Writer) {
 	d.encoder.Encode(ptr, w)
 }
 
+// recordKey is a record and the Go type that one of its codecs is for. A codec
+// that is being built finds the codecs of its records by it, and not by their
+// CacheFingerprint, which takes a walk of all that a record holds.
+type recordKey struct {
+	record *RecordSchema
+	rtype  uintptr
+}
+
+// fieldKey is a field that is set to its default, and the Go type it is for.
+// Records that a schema was resolved into can share such a field.
+type fieldKey struct {
+	field *Field
+	rtype uintptr
+}
+
 type decoderContext struct {
 	cfg      *frozenConfig
-	decoders map[cacheKey]ValDecoder
+	decoders map[recordKey]ValDecoder
+	defaults map[fieldKey]ValDecoder
+	skips    skipDecoders
 	noBytes  noBytesMemo
+	// later is held by a build that begins while others may be decoding.
+	later sync.Mutex
 }
 
 func newDecoderContext(cfg *frozenConfig) *decoderContext {
 	return &decoderContext{
 		cfg:      cfg,
-		decoders: make(map[cacheKey]ValDecoder),
+		decoders: make(map[recordKey]ValDecoder),
+		defaults: make(map[fieldKey]ValDecoder),
+		skips:    make(skipDecoders),
 	}
+}
+
+// genericDecoder decodes the values of a schema into the Go type that they have
+// in an any.
+type genericDecoder struct {
+	typ reflect2.Type
+	dec ValDecoder
+	err error
+}
+
+// onFirstUse returns a function that builds the generic decoder of schema when
+// it is first called, with the decoders that d has built before.
+func (d *decoderContext) onFirstUse(schema Schema) func() genericDecoder {
+	return sync.OnceValue(func() genericDecoder {
+		typ, err := genericReceiver(schema)
+		if err != nil {
+			return genericDecoder{err: err}
+		}
+		d.later.Lock()
+		defer d.later.Unlock()
+		return genericDecoder{typ: typ, dec: decoderOfType(d, schema, typ)}
+	})
 }
 
 type encoderContext struct {
 	cfg      *frozenConfig
-	encoders map[cacheKey]ValEncoder
+	encoders map[recordKey]ValEncoder
 	noBytes  noBytesMemo
+	// later is held by a build that begins while others may be encoding.
+	later sync.Mutex
 }
 
 func newEncoderContext(cfg *frozenConfig) *encoderContext {
 	return &encoderContext{
 		cfg:      cfg,
-		encoders: make(map[cacheKey]ValEncoder),
+		encoders: make(map[recordKey]ValEncoder),
 	}
 }
 
@@ -225,16 +312,16 @@ func decoderOfType(d *decoderContext, schema Schema, typ reflect2.Type) ValDecod
 	case String, Bytes, Int, Long, Float, Double, Boolean:
 		return createDecoderOfNative(schema.(*PrimitiveSchema), typ)
 	case Record:
-		key := cacheKey{fingerprint: schema.CacheFingerprint(), rtype: typ.RType()}
-		defDec := &deferDecoder{}
-		d.decoders[key] = defDec
-		defDec.decoder = createDecoderOfRecord(d, schema.(*RecordSchema), typ)
-		return defDec.decoder
-	case Ref:
-		key := cacheKey{fingerprint: schema.(*RefSchema).Schema().CacheFingerprint(), rtype: typ.RType()}
+		rec := schema.(*RecordSchema)
+		key := recordKey{record: rec, rtype: typ.RType()}
 		if dec, f := d.decoders[key]; f {
 			return dec
 		}
+		defDec := &deferDecoder{}
+		d.decoders[key] = defDec
+		defDec.decoder = createDecoderOfRecord(d, rec, typ)
+		return defDec.decoder
+	case Ref:
 		return decoderOfType(d, schema.(*RefSchema).Schema(), typ)
 	case Enum:
 		return createDecoderOfEnum(schema.(*EnumSchema), typ)
@@ -257,8 +344,8 @@ func (c *frozenConfig) EncoderOf(schema Schema, typ reflect2.Type) ValEncoder {
 		typ = reflect2.TypeOf((*null)(nil))
 	}
 
-	rtype := typ.RType()
-	encoder := c.getEncoderFromCache(schema.CacheFingerprint(), rtype)
+	identity, rtype := c.identity(schema), typ.RType()
+	encoder := c.getEncoderFromCache(identity, rtype)
 	if encoder != nil {
 		return encoder
 	}
@@ -267,7 +354,7 @@ func (c *frozenConfig) EncoderOf(schema Schema, typ reflect2.Type) ValEncoder {
 	if typ.LikePtr() {
 		encoder = &onePtrEncoder{encoder}
 	}
-	c.addEncoderToCache(schema.CacheFingerprint(), rtype, encoder)
+	c.addEncoderToCache(identity, rtype, encoder)
 	return encoder
 }
 
@@ -286,7 +373,7 @@ func encoderOfType(e *encoderContext, schema Schema, typ reflect2.Type) ValEncod
 	}
 
 	if typ.Kind() == reflect.Interface {
-		return &interfaceEncoder{schema: schema, typ: typ}
+		return &interfaceEncoder{schema: schema, typ: typ, values: valueEncoders{context: e}}
 	}
 
 	switch schema.Type() {
@@ -295,16 +382,16 @@ func encoderOfType(e *encoderContext, schema Schema, typ reflect2.Type) ValEncod
 	case String, Bytes, Int, Long, Float, Double, Boolean:
 		return createEncoderOfNative(schema.(*PrimitiveSchema), typ)
 	case Record:
-		key := cacheKey{fingerprint: schema.CacheFingerprint(), rtype: typ.RType()}
-		defEnc := &deferEncoder{}
-		e.encoders[key] = defEnc
-		defEnc.encoder = createEncoderOfRecord(e, schema.(*RecordSchema), typ)
-		return defEnc.encoder
-	case Ref:
-		key := cacheKey{fingerprint: schema.(*RefSchema).Schema().CacheFingerprint(), rtype: typ.RType()}
+		rec := schema.(*RecordSchema)
+		key := recordKey{record: rec, rtype: typ.RType()}
 		if enc, f := e.encoders[key]; f {
 			return enc
 		}
+		defEnc := &deferEncoder{}
+		e.encoders[key] = defEnc
+		defEnc.encoder = createEncoderOfRecord(e, rec, typ)
+		return defEnc.encoder
+	case Ref:
 		return encoderOfType(e, schema.(*RefSchema).Schema(), typ)
 	case Enum:
 		return createEncoderOfEnum(schema.(*EnumSchema), typ)

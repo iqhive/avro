@@ -3,6 +3,8 @@ package avro_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/iqhive/avro/v2"
@@ -50,6 +52,28 @@ func TestEncoder_EnumInvalidSymbol(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// The symbols of a long enum are looked up in a map.
+func TestEncoder_EnumOfManySymbols(t *testing.T) {
+	for _, n := range []int{16, 17, 40} {
+		symbols := make([]string, n)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("S%d", i)
+		}
+		schema, err := avro.NewEnumSchema("many", "", symbols)
+		require.NoError(t, err)
+
+		for i, symbol := range symbols {
+			for _, value := range []any{symbol, textSymbol{symbol}, appendedSymbol{textSymbol{symbol}}} {
+				got, err := avro.Marshal(schema, value)
+				require.NoError(t, err)
+				assert.Equal(t, []byte{byte(2 * i)}, got)
+			}
+		}
+		_, err = avro.Marshal(schema, "S")
+		assert.ErrorContains(t, err, "unknown enum symbol")
+	}
+}
+
 func TestEncoder_EnumTextMarshaler(t *testing.T) {
 	defer ConfigTeardown()
 
@@ -63,6 +87,27 @@ func TestEncoder_EnumTextMarshaler(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []byte{0x02}, buf.Bytes())
+}
+
+// symbolText is the text of a symbol, ready made.
+type symbolText []byte
+
+func (s symbolText) MarshalText() ([]byte, error) { return s, nil }
+
+func TestEncoder_EnumTextMarshalerCopiesNoSymbol(t *testing.T) {
+	// Go needs no memory to copy a string of up to 32 bytes.
+	long := strings.Repeat("a", 33)
+	schema, err := avro.ParseWithCache(`{"type":"enum","name":"test","symbols":["a","`+long+`"]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	allocs := func(symbol string) float64 {
+		var value any = symbolText(symbol)
+		return testing.AllocsPerRun(100, func() {
+			_, err := avro.Marshal(schema, value)
+			require.NoError(t, err)
+		})
+	}
+
+	assert.Equal(t, allocs("a"), allocs(long))
 }
 
 func TestEncoder_EnumTextMarshalerPtr(t *testing.T) {

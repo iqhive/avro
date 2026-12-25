@@ -73,7 +73,8 @@ type schemaPayload struct {
 	References []SchemaReference `json:"references,omitempty"`
 }
 
-// SchemaReference represents a schema reference.
+// SchemaReference represents a schema reference: the version of Subject that
+// defines the type that a schema names as Name, its full name.
 type SchemaReference struct {
 	Name    string `json:"name"`
 	Subject string `json:"subject"`
@@ -90,28 +91,15 @@ type credentials struct {
 }
 
 type schemaInfoPayload struct {
-	Schema   string         `json:"schema"`
-	ID       int            `json:"id"`
-	Version  int            `json:"version"`
-	Metadata schemaMetadata `json:"metadata"`
+	Schema     string            `json:"schema"`
+	References []SchemaReference `json:"references"`
+	ID         int               `json:"id"`
+	Version    int               `json:"version"`
+	Metadata   schemaMetadata    `json:"metadata"`
 }
 
 type schemaMetadata struct {
 	Properties map[string]string `json:"properties"`
-}
-
-// Parse converts the string schema registry response into a
-// SchemaInfo object with an avro.Schema schema.
-func (s *schemaInfoPayload) Parse() (info SchemaInfo, err error) {
-	info = SchemaInfo{
-		ID:      s.ID,
-		Version: s.Version,
-		Metadata: SchemaMetadata{
-			Properties: s.Metadata.Properties,
-		},
-	}
-	info.Schema, err = avro.Parse(s.Schema)
-	return info, err
 }
 
 // SchemaInfo represents a schema and metadata information.
@@ -164,14 +152,41 @@ func WithBasicAuth(username, password string) ClientFunc {
 	}
 }
 
+// WithSchemaCache sets the cache that the client parses schemas in. By default
+// each client has a cache of its own, so that a registry's schemas neither
+// replace the types that the application has parsed nor use them. Set
+// avro.DefaultSchemaCache to share types with avro.Parse, for a registry that
+// is trusted to define them.
+//
+// Only a schema that lists no references takes types from the cache. One that
+// does list some takes its types from them, and is added to the cache with
+// them.
+func WithSchemaCache(cache *avro.SchemaCache) ClientFunc {
+	return func(c *Client) {
+		c.schemaCache = cache
+	}
+}
+
 // Client is an HTTP registry client.
+//
+// A schema that names types of other subjects is built from the versions that
+// it references, each built from the versions that it references in turn. The
+// client gets them from the registry with every request that returns such a
+// schema, so it must be allowed to read their subjects.
+//
+// Avro allows a name one definition in a schema, so a schema whose references
+// put two unlike versions of a type in it is an error. The two may differ in
+// docs, defaults, aliases, a field's sort order and other properties. They may
+// not differ in a logical type, its precision or its scale, even where they
+// encode alike.
 type Client struct {
 	client *http.Client
 	base   *url.URL
 
 	creds credentials
 
-	cache sync.Map // map[int]avro.Schema
+	cache       sync.Map // map[int]avro.Schema
+	schemaCache *avro.SchemaCache
 }
 
 // pathSegment escapes a subject as one segment of a request path. Joined
@@ -202,8 +217,42 @@ func NewClient(baseURL string, opts ...ClientFunc) (*Client, error) {
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.schemaCache == nil {
+		c.schemaCache = &avro.SchemaCache{}
+	}
 
 	return c, nil
+}
+
+// parse parses text, a schema that lists refs. Its subject is empty when it is
+// not known.
+func (c *Client) parse(ctx context.Context, subject, text string, refs []SchemaReference) (avro.Schema, error) {
+	if len(refs) == 0 {
+		schema, err := avro.ParseWithCache(text, "", c.schemaCache)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w (a type that the schema neither defines nor references has to be in the cache of registry.WithSchemaCache)", err,
+			)
+		}
+		return schema, nil
+	}
+
+	// A schema that defines every type it names needs none of its references.
+	// Parsing shows that only if no type in it has an alias: the parser finds a
+	// type by an alias too, where Avro has the name stand for a referenced type.
+	parsed, types, err := parseWith(text, nil)
+	if err != nil || parsed.hasAlias() {
+		r := resolver{client: c, met: map[SchemaReference]*reference{}}
+		var resolved []*reference
+		if resolved, err = r.resolve(ctx, subject, refs); err != nil {
+			return nil, err
+		}
+		if parsed, types, err = parseWith(text, resolved); err != nil {
+			return nil, fmt.Errorf("parsing with the types of its references: %w", err)
+		}
+	}
+	c.schemaCache.AddAll(types)
+	return parsed.schema, nil
 }
 
 // GetSchema returns the schema with the given id.
@@ -221,7 +270,7 @@ func (c *Client) GetSchema(ctx context.Context, id int) (avro.Schema, error) {
 		return nil, err
 	}
 
-	schema, err := avro.Parse(resp.Schema)
+	schema, err := c.parse(ctx, "", resp.Schema, resp.References)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +317,7 @@ func (c *Client) GetSchemaByVersion(ctx context.Context, subject string, version
 	if err := c.request(ctx, http.MethodGet, p, nil, &resp); err != nil {
 		return nil, err
 	}
-	return avro.Parse(resp.Schema)
+	return c.parse(ctx, subject, resp.Schema, resp.References)
 }
 
 // GetLatestSchema gets the latest schema for a subject.
@@ -278,30 +327,39 @@ func (c *Client) GetLatestSchema(ctx context.Context, subject string) (avro.Sche
 	if err := c.request(ctx, http.MethodGet, p, nil, &resp); err != nil {
 		return nil, err
 	}
-	return avro.Parse(resp.Schema)
+	return c.parse(ctx, subject, resp.Schema, resp.References)
 }
 
 // GetSchemaInfo gets the schema and schema metadata for a subject and version.
 func (c *Client) GetSchemaInfo(ctx context.Context, subject string, version int) (SchemaInfo, error) {
-	var resp schemaInfoPayload
-	p := "subjects/" + pathSegment(subject) + "/versions/" + strconv.Itoa(version)
-	if err := c.request(ctx, http.MethodGet, p, nil, &resp); err != nil {
-		return SchemaInfo{}, err
-	}
-	return resp.Parse()
+	return c.schemaInfo(ctx, subject, strconv.Itoa(version))
 }
 
 // GetLatestSchemaInfo gets the latest schema and schema metadata for a subject.
 func (c *Client) GetLatestSchemaInfo(ctx context.Context, subject string) (SchemaInfo, error) {
+	return c.schemaInfo(ctx, subject, "latest")
+}
+
+func (c *Client) schemaInfo(ctx context.Context, subject, version string) (SchemaInfo, error) {
 	var resp schemaInfoPayload
-	p := "subjects/" + pathSegment(subject) + "/versions/latest"
+	p := "subjects/" + pathSegment(subject) + "/versions/" + version
 	if err := c.request(ctx, http.MethodGet, p, nil, &resp); err != nil {
 		return SchemaInfo{}, err
 	}
-	return resp.Parse()
+
+	schema, err := c.parse(ctx, subject, resp.Schema, resp.References)
+	return SchemaInfo{
+		Schema:   schema,
+		ID:       resp.ID,
+		Version:  resp.Version,
+		Metadata: SchemaMetadata{Properties: resp.Metadata.Properties},
+	}, err
 }
 
 // CreateSchema creates a schema in the registry, returning the schema id.
+//
+// An error that comes with an id is not the registry's refusal: the schema is
+// registered, and the client could not get its references or parse it.
 func (c *Client) CreateSchema(
 	ctx context.Context,
 	subject, schema string,
@@ -314,7 +372,7 @@ func (c *Client) CreateSchema(
 		return 0, nil, err
 	}
 
-	sch, err := avro.Parse(schema)
+	sch, err := c.parse(ctx, subject, schema, references)
 	return resp.ID, sch, err
 }
 
@@ -324,6 +382,8 @@ func (c *Client) IsRegistered(ctx context.Context, subject, schema string) (int,
 }
 
 // IsRegisteredWithRefs determines if the schema is registered, with optional referenced schemas.
+//
+// An error that comes with an id is one that CreateSchema describes.
 func (c *Client) IsRegisteredWithRefs(
 	ctx context.Context,
 	subject, schema string,
@@ -335,7 +395,7 @@ func (c *Client) IsRegisteredWithRefs(
 		return 0, nil, err
 	}
 
-	sch, err := avro.Parse(schema)
+	sch, err := c.parse(ctx, subject, schema, references)
 	return resp.ID, sch, err
 }
 

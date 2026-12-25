@@ -433,6 +433,63 @@ func TestGenerator_ResetClearsUsedFieldTypes(t *testing.T) {
 	assert.Equal(t, []string{"test.someString"}, g.UnusedFieldTypes())
 }
 
+func TestGenerator_LeavesTypesOfEarlierStructsNamed(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"known.Order","fields":[
+		{"name":"total","type":{"type":"record","name":"known.Money","fields":[{"name":"amount","type":"long"}]}},
+		{"name":"line","type":{"type":"record","name":"known.Line","fields":[{"name":"price","type":"known.Money"}]}}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	const line = `{"name":"known.Line","type":"record","fields":[{"name":"price","type":"known.Money"}]}`
+
+	g := gen.NewGenerator("something", nil, gen.WithEncoders(true))
+	for range 2 {
+		g.Parse(schema)
+		var buf bytes.Buffer
+		require.NoError(t, g.Write(&buf))
+		assert.Contains(t, buf.String(), "avro.MustParse(`"+line+"`)")
+
+		// Money is not there for a line that comes alone.
+		g.Reset()
+		g.Parse(schema.(*avro.RecordSchema).Fields()[1].Type())
+		buf.Reset()
+		require.NoError(t, g.Write(&buf))
+		assert.NotContains(t, buf.String(), line)
+		g.Reset()
+	}
+}
+
+// The types within a recursive one come before it, and the first of them that
+// names it defines it for the others.
+func TestGenerator_DefinesARecursiveTypeOnceForTheTypesInIt(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"known.Expr","fields":[
+		{"name":"not","type":["null",{"type":"record","name":"known.Not","fields":[{"name":"of","type":"known.Expr"}]}]},
+		{"name":"neg","type":["null",{"type":"record","name":"known.Neg","fields":[{"name":"of","type":"known.Expr"}]}]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+
+	g := gen.NewGenerator("something", nil, gen.WithEncoders(true))
+	g.Parse(schema)
+	var buf bytes.Buffer
+	require.NoError(t, g.Write(&buf))
+	assert.Contains(t, buf.String(), "avro.MustParse(`"+`{"name":"known.Not","type":"record","fields":[{"name":"of","type":{"name":"known.Expr",`)
+	assert.Contains(t, buf.String(), "avro.MustParse(`"+`{"name":"known.Neg","type":"record","fields":[{"name":"of","type":"known.Expr"}]}`+"`)")
+}
+
+func TestGenerator_ResetForgetsRefusedDefinitions(t *testing.T) {
+	parse := func(typ string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"test","fields":[
+			{"name":"a","type":"`+typ+`"}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	g := gen.NewGenerator("something", nil)
+	g.Parse(parse("long"))
+	g.Parse(parse("string"))
+	require.Error(t, g.Write(&bytes.Buffer{}))
+
+	g.Reset()
+	g.Parse(parse("string"))
+	assert.NoError(t, g.Write(&bytes.Buffer{}))
+}
+
 func TestStruct_ErrorsWhenFieldTypeOverrideUnused(t *testing.T) {
 	schema := `{
   "type": "record",

@@ -1189,6 +1189,28 @@ func TestWithSchemaCache(t *testing.T) {
 	assert.Nil(t, avro.DefaultSchemaCache.Get("foo.bar.baz.FooMetadataEntry"))
 }
 
+func TestSchemaCache_DefaultIsTheFilesOwn(t *testing.T) {
+	avro.MustParse(`{"type":"record","name":"ocftest.cache.Shared","fields":[{"name":"a","type":"int"}]}`)
+	const outer = `{"type":"record","name":"ocftest.cache.Outer","fields":[{"name":"s","type":"ocftest.cache.Shared"}]}`
+	file := headerFile(t, outer, "null")
+
+	_, err := ocf.NewDecoder(bytes.NewReader(file))
+	require.ErrorContains(t, err, "unknown type: ocftest.cache.Shared", "a file cannot use the application's types")
+	assert.ErrorContains(t, err, "ocf.WithDecoderSchemaCache", "the way to share them")
+	_, err = ocf.NewEncoder(`"long"`, openOnDisk(t, file))
+	require.ErrorContains(t, err, "unknown type: ocftest.cache.Shared", "nor can one being appended to")
+	assert.ErrorContains(t, err, "ocf.WithEncoderSchemaCache", "the way to share them")
+
+	_, err = ocf.NewDecoder(bytes.NewReader(file), ocf.WithDecoderSchemaCache(avro.DefaultSchemaCache))
+	require.NoError(t, err, "unless it is asked for")
+	_, err = ocf.NewEncoder(`"long"`, openOnDisk(t, file), ocf.WithEncoderSchemaCache(avro.DefaultSchemaCache))
+	require.NoError(t, err)
+
+	// The application's own schema for a new file still can.
+	_, err = ocf.NewEncoder(outer, &bytes.Buffer{})
+	require.NoError(t, err)
+}
+
 func TestWithSchemaMarshaler(t *testing.T) {
 	schema := `{
 		"type": "record",

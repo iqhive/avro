@@ -623,6 +623,13 @@ func (c *timestampMillisCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 	w.WriteLong(sec*1e3 + msec)
 }
 
+func (c *timestampMillisCodec) holds(t time.Time) bool {
+	if c.local {
+		t = fromLocalWall(t)
+	}
+	return !timestampOutOfRange(t.Unix(), int64(t.Nanosecond()/1e6), minTimestampMillisSec, minTimestampMillisMillis, maxTimestampMillisSec, maxTimestampMillisMillis)
+}
+
 type timestampMicrosCodec struct {
 	local   bool
 	convert func(*Reader) int64
@@ -666,6 +673,13 @@ func (c *timestampMicrosCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 	w.WriteLong(sec*1e6 + usec)
 }
 
+func (c *timestampMicrosCodec) holds(t time.Time) bool {
+	if c.local {
+		t = fromLocalWall(t)
+	}
+	return !timestampOutOfRange(t.Unix(), int64(t.Nanosecond()/1e3), minTimestampMicrosSec, minTimestampMicrosMicros, maxTimestampMicrosSec, maxTimestampMicrosMicros)
+}
+
 type timestampNanosCodec struct {
 	local   bool
 	convert func(*Reader) int64
@@ -707,6 +721,13 @@ func (c *timestampNanosCodec) Encode(ptr unsafe.Pointer, w *Writer) {
 	}
 
 	w.WriteLong(sec*1e9 + nsec)
+}
+
+func (c *timestampNanosCodec) holds(t time.Time) bool {
+	if c.local {
+		t = fromLocalWall(t)
+	}
+	return !timestampOutOfRange(t.Unix(), int64(t.Nanosecond()), minTimestampNanosSec, minTimestampNanosNanos, maxTimestampNanosSec, maxTimestampNanosNanos)
 }
 
 func isTimestampLogicalType(lt LogicalType) bool {

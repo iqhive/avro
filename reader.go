@@ -41,14 +41,16 @@ type Reader struct {
 	// offset is how many bytes of the input came before buf, so offset + head
 	// is the position in the input.
 	offset int64
-	// valueStart is where the outermost value being read began, valuePaid how
-	// many array elements that take no bytes it has paid for with its own
-	// bytes, and slackUsed how much of the slack the Reader's values have
-	// used since NewReader or Reset: see takeNoBytes.
-	valueStart int64
-	valuePaid  int64
-	slackUsed  int64
-	Error      error
+	// valueStart is where the outermost value being read began. noBytesStart
+	// is where the last one began that holds array elements or records that
+	// take no bytes, noBytes how many it holds so far, and slackUsed how much
+	// of the slack the values before that used since NewReader or Reset: see
+	// takeNoBytes.
+	valueStart   int64
+	noBytesStart int64
+	noBytes      int64
+	slackUsed    int64
+	Error        error
 	// pending is an error the io.Reader returned together with data, which
 	// the next loadMore reports: io.Reader does not promise to return it
 	// again.
@@ -77,7 +79,8 @@ func (r *Reader) Reset(b []byte) *Reader {
 	r.depth = 0
 	r.offset = 0
 	r.valueStart = 0
-	r.valuePaid = 0
+	r.noBytesStart = 0
+	r.noBytes = 0
 	r.slackUsed = 0
 	r.pending = nil
 	r.Error = nil
@@ -97,7 +100,6 @@ func (r *Reader) enter() bool {
 	}
 	if r.depth == 0 {
 		r.valueStart = r.position()
-		r.valuePaid = 0
 	}
 	r.depth++
 	return true
@@ -113,34 +115,40 @@ func (r *Reader) position() int64 {
 	return r.offset + int64(r.head)
 }
 
-// noBytesPerByte is how many array elements that take no bytes each byte of a
-// value pays for. This library writes such arrays in blocks of at most
-// maxNoBytesBlock, one byte of count each, so its own output always stays
-// within it.
+// noBytesPerByte is how many array elements, and records within records, that
+// take no bytes each byte of a value pays for. This library writes arrays of
+// such elements in blocks of at most maxNoBytesBlock, one byte of count each,
+// so these stay within it unless the elements hold such records themselves.
 const noBytesPerByte = 8
 
 // takeNoBytes counts n more array elements that take no bytes of the input
-// (nulls, empty records, fixeds of size 0) and reports whether the Reader may
-// read them. Such elements cost no input, so unbounded, a block count alone
-// would make the decoder allocate memory, and spend time, that the data does
-// not fill. A value pays for noBytesPerByte of them with each of its own
-// bytes. Past that it draws on a slack of minArrayGrowth (lowered, never
-// raised, by Config.MaxSliceAllocSize) that the Reader's values share since
+// (nulls, empty records, fixeds of size 0), or records within a record that
+// take none, and reports whether the Reader may read them. They cost no input,
+// so unbounded, a block count or a schema alone would make the decoder
+// allocate memory, and spend time, that the data does not fill. A value pays
+// for noBytesPerByte of them with each of its own bytes. Past that it draws on
+// a slack of minArrayGrowth (lowered, never raised, by
+// Config.MaxSliceAllocSize) that the Reader's values share since
 // NewReader or Reset: one value for Unmarshal, the whole stream for a Decoder,
 // one block for the OCF decoder. So a value holds at most what its own bytes
 // pay for plus the slack, whatever came before it, and a stream of tiny values
 // cannot claim the slack again in each one. Past that it records an error.
+//
+// The bytes after such an element pay for it too, up to the next value that
+// holds any. Otherwise a stream of records that each begin with an empty one
+// would use the slack up.
 func (r *Reader) takeNoBytes(n int) bool {
-	credit := max(0, noBytesPerByte*(r.position()-r.valueStart)-r.valuePaid)
-	paid := min(int64(n), credit)
-	draw := int64(n) - paid
-	if draw > r.cfg.getNoBytesSlack()-r.slackUsed {
-		r.ReportError("decode array", "more elements that take no bytes than the value pays for "+
+	if r.noBytesStart != r.valueStart {
+		r.slackUsed += max(0, r.noBytes-noBytesPerByte*(r.valueStart-r.noBytesStart))
+		r.noBytesStart, r.noBytes = r.valueStart, 0
+	}
+	paid := noBytesPerByte * (r.position() - r.valueStart)
+	if int64(n) > paid-r.noBytes+r.cfg.getNoBytesSlack()-r.slackUsed {
+		r.ReportError("decode", "more elements and records that take no bytes than the value pays for "+
 			"(8 a byte, plus 1024 for the input)")
 		return false
 	}
-	r.valuePaid += paid
-	r.slackUsed += draw
+	r.noBytes += int64(n)
 	return true
 }
 

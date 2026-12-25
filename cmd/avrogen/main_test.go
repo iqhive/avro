@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -459,4 +462,53 @@ func TestParseInitialisms(t *testing.T) {
 			test.errFunc(t, err)
 		})
 	}
+}
+
+func TestAvroGen_SchemasOfARegistryWithTwoVersionsOfAType(t *testing.T) {
+	const (
+		money1 = `{"type":"record","name":"avrogen.Money","fields":[{"name":"amount","type":"long"}]}`
+		money2 = `{"type":"record","name":"avrogen.Money","fields":[{"name":"amount","type":"long"},{"name":"currency","type":"string"}]}`
+		total  = `","fields":[{"name":"total","type":"avrogen.Money"}]}`
+	)
+	type reference struct {
+		Name    string `json:"name"`
+		Subject string `json:"subject"`
+		Version int    `json:"version"`
+	}
+	type stored struct {
+		Schema     string      `json:"schema"`
+		References []reference `json:"references"`
+	}
+	versions := map[string]stored{
+		"/subjects/money/versions/1":   {Schema: money1},
+		"/subjects/money/versions/2":   {Schema: money2},
+		"/subjects/order/versions/1":   {`{"type":"record","name":"avrogen.Order` + total, []reference{{"avrogen.Money", "money", 1}}},
+		"/subjects/refund/versions/1":  {`{"type":"record","name":"avrogen.Refund` + total, []reference{{"avrogen.Money", "money", 1}}},
+		"/subjects/invoice/versions/1": {`{"type":"record","name":"avrogen.Invoice` + total, []reference{{"avrogen.Money", "money", 2}}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		version, ok := versions[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		_ = json.NewEncoder(w).Encode(version)
+	}))
+	defer srv.Close()
+	generate := func(entries ...string) (code int, stdout, stderr string) {
+		var out, errs bytes.Buffer
+		code = realMain(append([]string{"avrogen", "-pkg", "test", "-schemaregistry", srv.URL}, entries...), &out, &errs)
+		return code, out.String(), errs.String()
+	}
+
+	// One struct cannot be both versions, whichever comes first.
+	for _, entries := range [][]string{{"order:1", "invoice:1"}, {"invoice:1", "order:1"}, {"money:1", "money:2"}} {
+		code, out, errs := generate(entries...)
+		assert.Equal(t, 3, code, entries)
+		assert.Empty(t, out, entries)
+		assert.Contains(t, errs, "avrogen.Money", entries)
+	}
+
+	code, out, errs := generate("order:1", "refund:1", "money:1")
+	require.Zero(t, code, errs)
+	assert.Contains(t, out, "type Refund struct")
 }

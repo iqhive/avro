@@ -61,10 +61,10 @@ type Config struct {
 	// MaxSliceAllocSize is the maximum size that the decoder will allocate, set to the max heap
 	// allocation size by default.
 	// If this size is exceeded, the decoder returns an error.
-	// Array elements that take no bytes (nulls, empty records, fixeds of size 0) cost no input, so
-	// a value may hold at most 8 of them for each of its own bytes, plus a slack of 1024 (or of
-	// MaxSliceAllocSize when that is smaller) that the values of one Unmarshal, one Decoder's
-	// stream or one OCF block share.
+	// Array elements that take no bytes (nulls, empty records, fixeds of size 0) cost no input, and
+	// nor do such records within a record. So a value may hold at most 8 of them for each of its own
+	// bytes, plus a slack of 1024 (or of MaxSliceAllocSize when that is smaller) that the values of
+	// one Unmarshal, one Decoder's stream or one OCF block share.
 	MaxSliceAllocSize int
 
 	// MaxMapAllocSize is the maximum size that the decoder will allocate, set to the max heap
@@ -339,8 +339,8 @@ func (c *frozenConfig) getMaxSliceAllocSize() int {
 	return size
 }
 
-// getNoBytesSlack returns how many array elements that take no bytes a Reader
-// may read beyond what its bytes pay for: minArrayGrowth, the slack every
+// getNoBytesSlack returns how many elements and records that take no bytes a
+// Reader may read beyond what its bytes pay for: minArrayGrowth, the slack every
 // array has ahead of its data, or MaxSliceAllocSize when that is smaller. A
 // larger MaxSliceAllocSize must not raise it: set to its default or past it,
 // it would let a few bytes claim millions of such elements again.

@@ -95,8 +95,10 @@ func (r *Reader) ReadNext(schema Schema) any {
 		fields := schema.(*RecordSchema).Fields()
 		obj := make(map[string]any, len(fields))
 		for _, field := range fields {
+			start := r.position()
 			obj[field.Name()] = r.ReadNext(field.Type())
-			if r.Error != nil {
+			// A record that took no bytes counts, as in the decoders.
+			if r.Error != nil || (r.position() == start && isRecord(field.Type()) && !r.takeNoBytes(1)) {
 				obj = nil
 				break
 			}
