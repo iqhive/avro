@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2018,4 +2019,1484 @@ func TestFix_PointerToIntegerUnderAUnion(t *testing.T) {
 	assert.Error(t, err, "*uint")
 	_, err = avro.Marshal(union, &u64)
 	assert.Error(t, err, "*uint64")
+}
+
+// A plain time.Time or time.Duration under a union of several types for it
+// went to the one that the resolver had registered first, whatever that lost:
+// beside a date a time.Time lost its time of day, and beside a type in
+// milliseconds both lost their microseconds, with no error. A value now goes to
+// a timestamp before a date, and to a finer unit before a coarser one, but not
+// to a type whose range it is outside while another can hold it. A pointer to a
+// time.Time was refused under such a union.
+func TestFix_TimeUnderAUnionOfSeveralTimeTypes(t *testing.T) {
+	const (
+		date        = `{"type":"int","logicalType":"date"}`
+		millis      = `{"type":"long","logicalType":"timestamp-millis"}`
+		micros      = `{"type":"long","logicalType":"timestamp-micros"}`
+		nanos       = `{"type":"long","logicalType":"timestamp-nanos"}`
+		localMillis = `{"type":"long","logicalType":"local-timestamp-millis"}`
+		localMicros = `{"type":"long","logicalType":"local-timestamp-micros"}`
+		localNanos  = `{"type":"long","logicalType":"local-timestamp-nanos"}`
+		timeMillis  = `{"type":"int","logicalType":"time-millis"}`
+		timeMicros  = `{"type":"long","logicalType":"time-micros"}`
+	)
+	now := time.Date(2026, 12, 25, 1, 2, 3, 456_789_012, time.UTC)
+	// Outside the range of nanoseconds, of microseconds, and of a date.
+	early := time.Date(1600, 2, 3, 4, 5, 6, 789_000_000, time.UTC)
+	late := time.Date(300_000, 2, 3, 4, 5, 6, 789_000_000, time.UTC)
+	latest := time.Date(200_000_000, 2, 3, 4, 5, 6, 0, time.UTC)
+	days := func(t time.Time) int64 { return t.Truncate(24*time.Hour).Unix() / 86400 }
+	// wall is what a local timestamp holds of t: the time its clock shows.
+	wall := func(t time.Time) time.Time {
+		t = t.Local()
+		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	}
+	const (
+		short = 90 * time.Microsecond
+		long  = 600 * time.Hour // More milliseconds than an int holds.
+	)
+
+	for _, tc := range []struct {
+		name  string
+		union string
+		value any
+		want  []byte
+	}{
+		{"a timestamp before a date", `["null",` + micros + `,` + date + `]`, now, longs(1, now.UnixMicro())},
+		{"wherever the union has it", `["null",` + date + `,` + micros + `]`, now, longs(2, now.UnixMicro())},
+		{"a coarse timestamp too", `[` + date + `,` + millis + `]`, now, longs(1, now.UnixMilli())},
+		{"a local timestamp too", `[` + date + `,` + localMillis + `]`, now, longs(1, wall(now).UnixMilli())},
+		{"the finest timestamp", `[` + date + `,` + millis + `,` + micros + `,` + nanos + `]`, now, longs(3, now.UnixNano())},
+		{"micros before millis", `[` + millis + `,` + micros + `]`, now, longs(1, now.UnixMicro())},
+		{"the finest local timestamp", `[` + localMillis + `,` + localMicros + `,` + localNanos + `]`, now, longs(2, wall(now).UnixNano())},
+		// A local timestamp does not hold which instant it is.
+		{"an instant before a local time", `[` + localNanos + `,` + millis + `]`, now, longs(1, now.UnixMilli())},
+		{"a time that micros holds", `[` + nanos + `,` + micros + `,` + millis + `]`, early, longs(1, early.UnixMicro())},
+		{"a time that local nanos do not hold", `[` + localNanos + `,` + localMicros + `]`, early, longs(1, wall(early).UnixMicro())},
+		{"a time that millis holds", `[` + nanos + `,` + micros + `,` + millis + `]`, late, longs(2, late.UnixMilli())},
+		{"a time that only a date holds", `[` + nanos + `,` + date + `]`, early, longs(1, days(early))},
+		{"the zero time", `["null",` + nanos + `,` + date + `]`, time.Time{}, longs(2, days(time.Time{}))},
+		{"a time that a date does not hold", `[` + date + `,` + millis + `]`, latest, longs(1, latest.UnixMilli())},
+		{"one type for a time", `["null",` + date + `,"string"]`, now, longs(1, days(now))},
+
+		{"a duration", `["null",` + timeMillis + `,` + timeMicros + `]`, short, longs(2, short.Microseconds())},
+		{"a duration that millis do not hold", `[` + timeMicros + `,` + timeMillis + `]`, long, longs(0, long.Microseconds())},
+		{"one type for a duration", `["null",` + timeMillis + `,"string"]`, long / 10, longs(1, (long / 10).Milliseconds())},
+
+		{"a pointer", `["null",` + date + `,` + micros + `]`, &now, longs(2, now.UnixMicro())},
+		{"a pointer to a time that nanos do not hold", `["null",` + nanos + `,` + date + `]`, &early, longs(2, days(early))},
+		{"a pointer to a pointer", `["null",` + date + `,` + micros + `]`, new(&now), longs(2, now.UnixMicro())},
+		{"a nil pointer", `[` + date + `,"null",` + micros + `]`, (*time.Time)(nil), longs(1)},
+		{"a pointer to a duration", `["null",` + timeMillis + `,` + timeMicros + `]`, new(short), longs(2, short.Microseconds())},
+		{"a nil pointer to a duration", `["null",` + timeMillis + `,` + timeMicros + `]`, (*time.Duration)(nil), longs(0)},
+
+		{"a date by name", `[` + date + `,` + micros + `]`, map[string]any{"int.date": now}, longs(0, days(now))},
+		{"millis by name", `[` + millis + `,` + micros + `]`, map[string]any{"long.timestamp-millis": now}, longs(0, now.UnixMilli())},
+		{"a duration by name", `[` + timeMillis + `,` + timeMicros + `]`, map[string]any{"int.time-millis": long / 10}, longs(0, (long / 10).Milliseconds())},
+	} {
+		got, err := avro.Marshal(avro.MustParse(tc.union), tc.value)
+		if assert.NoError(t, err, tc.name) {
+			assert.Equal(t, tc.want, got, tc.name)
+		}
+	}
+
+	_, err := avro.Marshal(avro.MustParse(`[`+nanos+`,`+micros+`]`), late)
+	assert.ErrorContains(t, err, "out of range", "a time that neither type holds")
+	_, err = avro.Marshal(avro.MustParse(`[`+date+`,`+micros+`]`), (*time.Time)(nil))
+	assert.ErrorContains(t, err, "without null", "a nil pointer under a union without null")
+
+	// In a record's fields, held by an any, and in an array and a map.
+	const union = `["null",` + date + `,` + micros + `]`
+	rec := avro.MustParse(`{"type":"record","name":"fixes.TimeUnion","fields":[
+		{"name":"value","type":` + union + `},{"name":"pointer","type":` + union + `},{"name":"held","type":` + union + `},
+		{"name":"none","type":` + union + `},{"name":"list","type":{"type":"array","items":` + union + `}},
+		{"name":"pairs","type":{"type":"map","values":` + union + `}},
+		{"name":"took","type":["null",` + timeMillis + `,` + timeMicros + `]}]}`)
+	type times struct {
+		Value   time.Time            `avro:"value"`
+		Pointer *time.Time           `avro:"pointer"`
+		Held    any                  `avro:"held"`
+		None    *time.Time           `avro:"none"`
+		List    []time.Time          `avro:"list"`
+		Pairs   map[string]time.Time `avro:"pairs"`
+		Took    time.Duration        `avro:"took"`
+	}
+	at := now.Truncate(time.Microsecond)
+	want := map[string]any{
+		"value": at, "pointer": at, "held": at, "none": nil,
+		"list": []any{at}, "pairs": map[string]any{"k": at}, "took": short,
+	}
+	for name, value := range map[string]any{
+		"a struct": times{Value: now, Pointer: &now, Held: now, List: []time.Time{now}, Pairs: map[string]time.Time{"k": now}, Took: short},
+		"a map": map[string]any{
+			"value": now, "pointer": &now, "held": now, "none": (*time.Time)(nil),
+			"list": []any{now}, "pairs": map[string]any{"k": &now}, "took": short,
+		},
+	} {
+		data, err := avro.Marshal(rec, value)
+		require.NoError(t, err, name)
+		var got any
+		require.NoError(t, avro.Unmarshal(rec, data, &got), name)
+		assert.Equal(t, want, got, name)
+	}
+
+	// The range of a local timestamp is one of times that the clock shows.
+	prev := time.Local
+	time.Local = time.FixedZone("test", 5*60*60+30*60)
+	defer func() { time.Local = prev }()
+	edge := time.Unix(0, math.MaxInt64).Add(-time.Hour)
+	got, err := avro.Marshal(avro.MustParse(`[`+localNanos+`,`+localMicros+`]`), edge)
+	require.NoError(t, err)
+	assert.Equal(t, longs(1, wall(edge).UnixMicro()), got)
+}
+
+// schemaPart parses typ as the type of a field that comes after def, a
+// definition of fixes.part.T, and returns that field's type alone: a schema
+// that names fixes.part.T and does not define it, as a part of a larger schema
+// or a type from SchemaCache.Get can.
+func schemaPart(t *testing.T, def, typ string) avro.Schema {
+	t.Helper()
+	whole, err := avro.ParseWithCache(`{"type":"record","name":"fixes.part.Whole","fields":[
+		{"name":"def","type":`+def+`},{"name":"part","type":`+typ+`}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	return whole.(*avro.RecordSchema).Fields()[1].Type()
+}
+
+// A Config keeps the codecs of a resolved schema, and found them again by the
+// writer's canonical text. For a writer's schema that names a type and does not
+// define it, that text is the same whatever the type holds. Data of a second
+// version of the writer was then decoded as the first version's, with no
+// error: a number read as 0, an enum's symbol as another one, and a field as
+// its default.
+func TestFix_ResolvedSchemasOfUnlikeWritersShareNoCodec(t *testing.T) {
+	record := func(fields string) string {
+		return `{"type":"record","name":"fixes.part.T","fields":[` + fields + `]}`
+	}
+	enum := func(symbols string) string {
+		return `{"type":"enum","name":"fixes.part.T","symbols":[` + symbols + `]}`
+	}
+	type writer struct {
+		def         string
+		value, want any
+	}
+	for _, typ := range []struct {
+		name, reader string
+		writers      [2]writer
+	}{
+		{"number", record(`{"name":"n","type":"double"}`), [2]writer{
+			{record(`{"name":"n","type":"long"}`), map[string]any{"n": int64(3)}, map[string]any{"n": 3.0}},
+			{record(`{"name":"n","type":"float"}`), map[string]any{"n": float32(3)}, map[string]any{"n": 3.0}},
+		}},
+		{"symbol", enum(`"A","B","C"`), [2]writer{{enum(`"A","B"`), "B", "B"}, {enum(`"B","A"`), "B", "B"}}},
+		{"field", record(`{"name":"n","type":"double"},{"name":"s","type":"string","default":"none"}`), [2]writer{
+			{record(`{"name":"n","type":"long"}`), map[string]any{"n": int64(3)}, map[string]any{"n": 3.0, "s": "none"}},
+			{
+				record(`{"name":"n","type":"long"},{"name":"s","type":"string"}`),
+				map[string]any{"n": int64(3), "s": "some"},
+				map[string]any{"n": 3.0, "s": "some"},
+			},
+		}},
+	} {
+		for _, in := range []struct {
+			name, reader, writer string
+			hold                 func(any) any
+		}{
+			{"an array", `{"type":"array","items":"fixes.part.T"}`, `{"type":"array","items":"fixes.part.T"}`, func(v any) any { return []any{v} }},
+			{"a map", `{"type":"map","values":"fixes.part.T"}`, `{"type":"map","values":"fixes.part.T"}`, func(v any) any { return map[string]any{"k": v} }},
+			{"a union", `["null","fixes.part.T"]`, `["null","fixes.part.T"]`, func(v any) any { return map[string]any{"fixes.part.T": v} }},
+			{"the writer's union", `"fixes.part.T"`, `["fixes.part.T"]`, func(v any) any { return map[string]any{"fixes.part.T": v} }},
+			{
+				"a record field", `{"type":"record","name":"fixes.part.R","fields":[{"name":"f","type":"fixes.part.T"}]}`,
+				`{"type":"record","name":"fixes.part.R","fields":[{"name":"f","type":"fixes.part.T"}]}`, func(v any) any { return map[string]any{"f": v} },
+			},
+		} {
+			for first := range typ.writers {
+				t.Run(fmt.Sprintf("%s in %s, version %d first", typ.name, in.name, first+1), func(t *testing.T) {
+					api := avro.Config{}.Freeze()
+					reader := schemaPart(t, typ.reader, in.reader)
+					for _, w := range []writer{typ.writers[first], typ.writers[1-first]} {
+						schema := schemaPart(t, w.def, in.writer)
+						data, err := api.Marshal(schema, in.hold(w.value))
+						require.NoError(t, err)
+						resolved, err := avro.NewSchemaCompatibility().Resolve(reader, schema)
+						require.NoError(t, err)
+						var got any
+						require.NoError(t, api.Unmarshal(resolved, data, &got))
+						assert.Equal(t, in.hold(w.want), got)
+					}
+				})
+			}
+		}
+	}
+}
+
+type (
+	fixAmount struct {
+		N float64 `avro:"n"`
+	}
+	fixLine struct {
+		Price fixAmount `avro:"price"`
+	}
+	fixPriced interface{ price() float64 }
+)
+
+func (l *fixLine) price() float64 { return l.Price.N }
+
+// A record that a Go struct holds in a field of an interface type is decoded
+// with its own part of the schema. The same fault reached whole schemas there:
+// the price of a second version of the writer read as 0.
+func TestFix_ResolvedRecordsInAnInterfaceShareNoCodec(t *testing.T) {
+	order := func(typ string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.Held","fields":[
+			{"name":"total","type":{"type":"record","name":"fixes.HeldAmount","fields":[{"name":"n","type":"`+typ+`"}]}},
+			{"name":"line","type":{"type":"record","name":"fixes.HeldLine","fields":[{"name":"price","type":"fixes.HeldAmount"}]}}
+		]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	type held struct {
+		Total fixAmount `avro:"total"`
+		Line  fixPriced `avro:"line"`
+	}
+	reader := order("double")
+	api := avro.Config{}.Freeze()
+	for _, w := range []struct {
+		typ string
+		n   any
+	}{{"long", int64(3)}, {"float", float32(3)}} {
+		writer := order(w.typ)
+		amount := map[string]any{"n": w.n}
+		data, err := api.Marshal(writer, map[string]any{"total": amount, "line": map[string]any{"price": amount}})
+		require.NoError(t, err)
+		resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+		require.NoError(t, err)
+		got := held{Line: &fixLine{}}
+		require.NoError(t, api.Unmarshal(resolved, data, &got), w.typ)
+		assert.Equal(t, held{Total: fixAmount{3}, Line: &fixLine{fixAmount{3}}}, got, w.typ)
+	}
+}
+
+// Nor did that cache tell which of the writer's fields a reader leaves out. Of
+// two versions of a reader, the one with a field that the other lacks read it
+// as its zero value, and the one without it was given it, with no error.
+func TestFix_ResolvedSchemasOfUnlikeReadersShareNoCodec(t *testing.T) {
+	record := func(fields string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"array","items":
+			{"type":"record","name":"fixes.Reading","fields":[`+fields+`]}}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	type reading struct {
+		ID   int    `avro:"id"`
+		Note string `avro:"note"`
+		N    any    `avro:"n"`
+	}
+	writer := record(`{"name":"id","type":"int"},{"name":"note","type":"string"},{"name":"n","type":"int"}`)
+	data, err := avro.Marshal(writer, []any{map[string]any{"id": 1, "note": "late", "n": 2}})
+	require.NoError(t, err)
+
+	// The readers take the number as it was written, or as a long.
+	for typ, two := range map[string]any{"int": 2, "long": int64(2)} {
+		n := `{"name":"n","type":"` + typ + `"}`
+		all := record(`{"name":"id","type":"int"},{"name":"note","type":"string"},` + n)
+		noID := record(`{"name":"note","type":"string"},` + n)
+		noNote := record(`{"name":"id","type":"int"},` + n)
+		want := map[avro.Schema][]reading{all: {{1, "late", two}}, noID: {{0, "late", two}}, noNote: {{1, "", two}}}
+		for _, order := range [][]avro.Schema{{noNote, all, noID}, {all, noID, noNote}, {noID, noNote, all}} {
+			api := avro.Config{}.Freeze()
+			for _, reader := range order {
+				resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+				require.NoError(t, err)
+				var got []reading
+				require.NoError(t, api.Unmarshal(resolved, data, &got))
+				assert.Equal(t, want[reader], got, "the reader %s", reader)
+			}
+		}
+	}
+}
+
+// A record met again inside itself, before resolving had come to what differs
+// in it, counted as the reader's own. A type in between, such as the array of a
+// tree's branches, then shared its codec with the same part of a schema
+// resolved against another writer.
+func TestFix_PartsOfResolvedRecursiveSchemasShareNoCodec(t *testing.T) {
+	tree := func(typ string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.Tree","fields":[
+			{"name":"branches","type":{"type":"array","items":"fixes.Tree"}},{"name":"size","type":"`+typ+`"}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	branches := func(schema avro.Schema) avro.Schema { return schema.(*avro.RecordSchema).Fields()[0].Type() }
+	reader := tree("double")
+	api := avro.Config{}.Freeze()
+	for _, w := range []struct {
+		typ  string
+		size any
+	}{{"long", int64(3)}, {"float", float32(3)}} {
+		writer := tree(w.typ)
+		data, err := api.Marshal(branches(writer), []any{map[string]any{"branches": []any{}, "size": w.size}})
+		require.NoError(t, err)
+		resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+		require.NoError(t, err)
+		var got any
+		require.NoError(t, api.Unmarshal(branches(resolved), data, &got), w.typ)
+		assert.Equal(t, []any{map[string]any{"branches": []any{}, "size": 3.0}}, got, w.typ)
+	}
+}
+
+// One schema can hold two versions of a type that differ in a default or an
+// alias alone, such as a cached type's and its own. Compatible and Resolve
+// gave the second version the answer they had for the first. A field that the
+// writer lacks and that has no default was then read out of the data that
+// follows it, and a union's first branch took a value of its second.
+func TestFix_CompatibilityTellsVersionsOfATypeApart(t *testing.T) {
+	parse := func(cache *avro.SchemaCache, schema string) avro.Schema {
+		parsed, err := avro.ParseWithCache(schema, "", cache)
+		require.NoError(t, err)
+		return parsed
+	}
+	money := func(more, fields string) string {
+		return `{"type":"record","name":"fixes.two.Money",` + more + `"fields":[{"name":"amount","type":"long"}` + fields + `]}`
+	}
+	const line = `{"type":"record","name":"fixes.two.Line","fields":[{"name":"price","type":"fixes.two.Money"}]}`
+
+	for _, tc := range []struct{ name, first, second, writer string }{
+		{"a default", money("", `,{"name":"scale","type":"int","default":2}`), money("", `,{"name":"scale","type":"int"}`), money("", "")},
+		{
+			"a field's alias", money("", `,{"name":"scale","type":"int","aliases":["digits"]}`),
+			money("", `,{"name":"scale","type":"int"}`), money("", `,{"name":"digits","type":"int"}`),
+		},
+	} {
+		order := func(price string) string {
+			return `{"type":"record","name":"fixes.two.Order","fields":[{"name":"line","type":` + price + `},
+				{"name":"total","type":"fixes.two.Money"},{"name":"note","type":"string"}]}`
+		}
+		cache := &avro.SchemaCache{}
+		parse(cache, tc.first)
+		parse(cache, line)
+		parse(cache, tc.second)
+		reader := parse(cache, order(`"fixes.two.Line"`))
+		writer := parse(&avro.SchemaCache{}, order(strings.Replace(line, `"fixes.two.Money"`, tc.writer, 1)))
+
+		const want = "reader field scale is missing in writer schema and has no default"
+		assert.ErrorContains(t, avro.NewSchemaCompatibility().Compatible(reader, writer), want, tc.name)
+		resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+		if !assert.ErrorContains(t, err, want, tc.name) {
+			value := map[string]any{"amount": 250, "digits": 3}
+			data, err := avro.Marshal(writer, map[string]any{
+				"line": map[string]any{"price": value}, "total": value, "note": "021 555 0123, call before noon",
+			})
+			require.NoError(t, err)
+			var got any
+			err = avro.Unmarshal(resolved, data, &got)
+			t.Errorf("%s: decoded %v, %v", tc.name, got, err)
+		}
+	}
+
+	// The first version of Money may read the writer's Cash, by its alias. The
+	// second may not, and stands before Cash in a union.
+	const cash = `{"type":"record","name":"fixes.two.Cash","fields":[{"name":"amount","type":"long"},{"name":"tax","type":"int"}]}`
+	paid := func(line, paid string) string {
+		return `{"type":"record","name":"fixes.two.Paid","fields":[{"name":"line","type":` + line + `},{"name":"paid","type":` + paid + `}]}`
+	}
+	cache := &avro.SchemaCache{}
+	parse(cache, money(`"aliases":["fixes.two.Cash"],`, ""))
+	parse(cache, line)
+	reader := parse(cache, paid(`"fixes.two.Line"`, `[`+money("", "")+`,`+cash+`]`))
+	writer := parse(&avro.SchemaCache{}, paid(strings.Replace(line, `"fixes.two.Money"`, cash, 1), `"fixes.two.Cash"`))
+	value := map[string]any{"amount": int64(250), "tax": 15}
+	data, err := avro.Marshal(writer, map[string]any{"line": map[string]any{"price": value}, "paid": value})
+	require.NoError(t, err)
+	resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+	require.NoError(t, err)
+	var got any
+	require.NoError(t, avro.Unmarshal(resolved, data, &got))
+	assert.Equal(t, map[string]any{"line": map[string]any{"price": map[string]any{"amount": int64(250)}}, "paid": value}, got)
+}
+
+// heldMoney returns a record whose fields f1, f2 and so on each hold a record
+// of their own, which holds a version of fixes.held.Money. A version is what
+// that has besides its amount. The types are parsed with caches, so that later
+// ones name the earlier, or are put together with the constructors, so that
+// each holds the next itself.
+func heldMoney(t *testing.T, parsed bool, versions ...string) avro.Schema {
+	t.Helper()
+	caches := map[string]*avro.SchemaCache{}
+	whole := &avro.SchemaCache{}
+	names := make([]string, len(versions))
+	fields := make([]*avro.Field, len(versions))
+	for i, version := range versions {
+		cache := caches[version]
+		if cache == nil {
+			cache = &avro.SchemaCache{}
+			caches[version] = cache
+			_, err := avro.ParseWithCache(`{"type":"record","name":"fixes.held.Money","fields":[{"name":"amount","type":"int"}`+version+`]}`, "", cache)
+			require.NoError(t, err)
+		}
+		name := fmt.Sprintf("T%d", i+1)
+		names[i] = fmt.Sprintf(`{"name":"f%d","type":"fixes.held.%s"}`, i+1, name)
+		holder, err := avro.ParseWithCache(`{"type":"record","name":"fixes.held.`+name+`","fields":[{"name":"m","type":"fixes.held.Money"}]}`, "", cache)
+		require.NoError(t, err)
+		if !parsed {
+			money := cache.Get("fixes.held.Money")
+			if ref, ok := money.(*avro.RefSchema); ok {
+				money = ref.Schema()
+			}
+			m, err := avro.NewField("m", money)
+			require.NoError(t, err)
+			holder, err = avro.NewRecordSchema(name, "fixes.held", []*avro.Field{m})
+			require.NoError(t, err)
+		}
+		whole.Add("fixes.held."+name, holder)
+		fields[i], err = avro.NewField(fmt.Sprintf("f%d", i+1), holder)
+		require.NoError(t, err)
+	}
+	if !parsed {
+		schema, err := avro.NewRecordSchema("Whole", "fixes.held", fields)
+		require.NoError(t, err)
+		return schema
+	}
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.held.Whole","fields":[`+strings.Join(names, ",")+`]}`, "", whole)
+	require.NoError(t, err)
+	return schema
+}
+
+// Two schemas can hold the same versions of a type in other places, or one of
+// them twice. The versions differ in a default or in a field's alias alone, so
+// the canonical text is the same, and a Config gave the second schema the
+// codecs of the first: a payment that leaves its currency out was written in
+// that of another one, and a field was read through an alias that it lacks.
+func TestFix_SchemasOfUnlikeVersionsShareNoCodec(t *testing.T) {
+	const (
+		nzd   = `,{"name":"currency","type":"string","default":"NZD"}`
+		aud   = `,{"name":"currency","type":"string","default":"AUD"}`
+		plain = `,{"name":"currency","type":"string"}`
+		alias = `,{"name":"currency","type":"string","aliases":["cur"]}`
+	)
+	type held struct {
+		M struct {
+			Amount   int    `avro:"amount"`
+			Currency string `avro:"cur"`
+		} `avro:"m"`
+	}
+	type whole struct {
+		F1 held `avro:"f1"`
+		F2 held `avro:"f2"`
+		F3 held `avro:"f3"`
+	}
+	// value gives each field an amount, and a currency if told to.
+	value := func(versions []string, currency bool) map[string]any {
+		v := map[string]any{}
+		for i := range versions {
+			money := map[string]any{"amount": i + 1}
+			if currency {
+				money["currency"] = fmt.Sprintf("C%d", i+1)
+			}
+			v[fmt.Sprintf("f%d", i+1)] = map[string]any{"m": money}
+		}
+		return v
+	}
+	marshal := func(t *testing.T, schema avro.Schema, v any) []byte {
+		data, err := avro.Config{}.Freeze().Marshal(schema, v)
+		require.NoError(t, err)
+		return data
+	}
+	uses := map[string]func(t *testing.T, api avro.API, parsed bool, versions []string) string{
+		"writing": func(t *testing.T, api avro.API, parsed bool, versions []string) string {
+			data, err := api.Marshal(heldMoney(t, parsed, versions...), value(versions, false))
+			return fmt.Sprintf("%q %v", data, err)
+		},
+		"reading": func(t *testing.T, api avro.API, parsed bool, versions []string) string {
+			schema := heldMoney(t, parsed, versions...)
+			var got whole
+			err := api.Unmarshal(schema, marshal(t, schema, value(versions, true)), &got)
+			return fmt.Sprintf("%+v %v", got, err)
+		},
+		"resolving": func(t *testing.T, api avro.API, parsed bool, versions []string) string {
+			written := plain
+			if versions[0] == nzd {
+				written = ""
+			}
+			writer := heldMoney(t, parsed, slices.Repeat([]string{written}, len(versions))...)
+			resolved, err := avro.NewSchemaCompatibility().Resolve(heldMoney(t, parsed, versions...), writer)
+			if err != nil {
+				return err.Error()
+			}
+			data := marshal(t, writer, value(versions, written != ""))
+			var generic any
+			require.NoError(t, api.Unmarshal(resolved, data, &generic))
+			var got whole
+			require.NoError(t, api.Unmarshal(resolved, data, &got))
+			return fmt.Sprintf("%v %+v", generic, got)
+		},
+	}
+
+	for _, pair := range [][2][]string{
+		{{nzd, aud, nzd}, {nzd, aud, aud}},
+		{{nzd, plain}, {plain, nzd}},
+		{{nzd, nzd}, {nzd, plain}},
+		{{plain, alias, plain}, {plain, alias, alias}},
+		{{alias, plain, plain}, {plain, alias, plain}},
+		{{alias, alias}, {alias, plain}},
+	} {
+		for name, use := range uses {
+			for _, parsed := range []bool{true, false} {
+				for first := range pair {
+					t.Run(fmt.Sprintf("%s, parsed %v, %v after %v", name, parsed, pair[1-first], pair[first]), func(t *testing.T) {
+						api := avro.Config{}.Freeze()
+						use(t, api, parsed, pair[first])
+						second := pair[1-first]
+						assert.Equal(t, use(t, avro.Config{}.Freeze(), parsed, second), use(t, api, parsed, second))
+					})
+				}
+			}
+		}
+	}
+}
+
+// A TypeConverter applies to a type that a schema holds itself, and not to a
+// reference to one, such as a parsed schema has from the second use of a type
+// on. A schema from Resolve holds enums and fixed types at every use. With one
+// codec for both, or for a type and a reference to it, whether a value was
+// converted came down to which of the two a Config had met first.
+func TestFix_TypesAndReferencesShareNoCodec(t *testing.T) {
+	order := func(name string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"`+name+`","aliases":["fixes.Purchase"],"fields":[
+			{"name":"note","type":["null","string"],"default":null},
+			{"name":"price","type":{"type":"fixed","name":"fixes.Money","size":2,"logicalType":"decimal","precision":4,"scale":2}},
+			{"name":"tax","type":"fixes.Money"}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	parsed := order("fixes.Order")
+	resolved, err := avro.NewSchemaCompatibility().Resolve(parsed, order("fixes.Purchase"))
+	require.NoError(t, err)
+	price := parsed.(*avro.RecordSchema).Fields()[1].Type()
+	tax := parsed.(*avro.RecordSchema).Fields()[2].Type()
+
+	type read struct {
+		schema avro.Schema
+		data   []byte
+		want   any
+	}
+	eleven, tenth := []byte{0x04, 0x4c}, big.NewRat(11, 10) // 11.00 and 1.10.
+	for name, pair := range map[string][2]read{
+		"a parsed schema and a resolved one": {
+			{parsed, []byte{0, 0x04, 0x4c, 0x00, 0x6e}, map[string]any{"note": nil, "price": "11.00 EUR", "tax": tenth}},
+			{resolved, []byte{0, 0x04, 0x4c, 0x00, 0x6e}, map[string]any{"note": nil, "price": "11.00 EUR", "tax": "1.10 EUR"}},
+		},
+		"a type and a reference to it": {{price, eleven, "11.00 EUR"}, {tax, eleven, big.NewRat(11, 1)}},
+	} {
+		for _, reads := range [][]read{{pair[0], pair[1]}, {pair[1], pair[0]}} {
+			api := avro.Config{}.Freeze()
+			api.RegisterTypeConverters(avro.TypeConversionFuncs{
+				AvroType:        avro.Fixed,
+				AvroLogicalType: avro.Decimal,
+				DecoderTypeConversion: func(in any, _ avro.Schema) (any, error) {
+					return in.(*big.Rat).FloatString(2) + " EUR", nil
+				},
+			})
+			for i, read := range reads {
+				var got any
+				require.NoError(t, api.Unmarshal(read.schema, read.data, &got))
+				assert.Equal(t, read.want, got, "%s, read %d", name, i)
+			}
+		}
+	}
+}
+
+// A TypeConverter is given the schema of its value, and can go by a property
+// that tells days from microseconds. Schemas that differ in nothing else shared
+// their codecs, so a converter was given the schema that the Config had met
+// first, and values were read and written by the wrong property.
+func TestFix_ConvertersAreGivenTheSchemaOfTheirValue(t *testing.T) {
+	const schema = `{"type":"record","name":"fixes.All","fields":[
+		{"name":"int","type":{"type":"int"}},
+		{"name":"null","type":{"type":"null"}},
+		{"name":"array","type":{"type":"array","items":"int"}},
+		{"name":"map","type":{"type":"map","values":"int"}},
+		{"name":"union","type":["null",{"type":"long"}]},
+		{"name":"enum","type":{"type":"enum","name":"fixes.Enum","symbols":["A"]}},
+		{"name":"fixed","type":{"type":"fixed","name":"fixes.Fixed","size":1}},
+		{"name":"date","type":{"type":"int","logicalType":"date"}}]}`
+	value := map[string]any{
+		"int": 1, "null": nil, "array": []any{1}, "map": map[string]any{"k": 1},
+		"union": map[string]any{"long": 1}, "enum": "A", "fixed": [1]byte{1}, "date": time.Unix(0, 0).UTC(),
+	}
+	// use returns the schemas that the converters were given for a value, by the
+	// schema itself and by a reference to it.
+	use := func(api avro.API, text string) []string {
+		var given []string
+		note := func(in any, schema avro.Schema) (any, error) {
+			text, err := json.Marshal(schema)
+			given = append(given, string(text))
+			return in, err
+		}
+		for _, typ := range []avro.Type{avro.Record, avro.Int, avro.Null, avro.Array, avro.Map, avro.Union, avro.Enum, avro.Fixed} {
+			api.RegisterTypeConverters(avro.TypeConversionFuncs{AvroType: typ, DecoderTypeConversion: note, EncoderTypeConversion: note})
+		}
+		api.RegisterTypeConverters(avro.TypeConversionFuncs{
+			AvroType: avro.Int, AvroLogicalType: avro.Date, DecoderTypeConversion: note, EncoderTypeConversion: note,
+		})
+		schema, err := avro.ParseWithCache(text, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		for _, schema := range []avro.Schema{schema, avro.NewRefSchema(schema.(*avro.RecordSchema))} {
+			data, err := api.Marshal(schema, value)
+			require.NoError(t, err)
+			var got any
+			require.NoError(t, api.Unmarshal(schema, data, &got))
+		}
+		return given
+	}
+
+	versions := []string{schema}
+	for _, change := range [][2]string{
+		{`"name":"fixes.All"`, `"owner":"a"`},
+		{`"name":"fixes.All"`, `"doc":"a"`},
+		{`"name":"fixes.All"`, `"aliases":["fixes.Old"]`},
+		{`"name":"int"`, `"pii":true`},
+		{`"name":"int"`, `"doc":"a"`},
+		{`"name":"int"`, `"order":"descending"`},
+		{`"type":"int"`, `"unit":"days"`},
+		{`"type":"int"`, `"unit":1`},
+		{`"type":"int"`, `"unit":"1"`},
+		{`"type":"int"`, `"unit":0`},
+		{`"type":"int"`, `"unit":-0.0`},
+		{`"type":"int"`, `"unit":null`},
+		{`"type":"int"`, `"unit":{"in":[null]}`},
+		{`"type":"int"`, `"unit":{"in":[false]}`},
+		{`"type":"int"`, `"logicalType":"fixes"`},
+		{`"logicalType":"date"`, `"unit":"days"`},
+		{`"type":"null"`, `"unit":"none"`},
+		{`"type":"array"`, `"unit":"days"`},
+		{`"type":"map"`, `"unit":"days"`},
+		{`"type":"long"`, `"unit":"days"`},
+		{`"name":"fixes.Enum"`, `"owner":"a"`},
+		{`"name":"fixes.Enum"`, `"doc":"a"`},
+		{`"name":"fixes.Enum"`, `"aliases":["fixes.Old"]`},
+		{`"name":"fixes.Fixed"`, `"owner":"a"`},
+		{`"name":"fixes.Fixed"`, `"aliases":["fixes.Old"]`},
+	} {
+		versions = append(versions, strings.Replace(schema, change[0], change[0]+","+change[1], 1))
+	}
+	want := make([][]string, len(versions))
+	for i, version := range versions {
+		want[i] = use(avro.Config{}.Freeze(), version)
+		require.NotContains(t, want[:i], want[i], version)
+	}
+
+	forth, back := avro.Config{}.Freeze(), avro.Config{}.Freeze()
+	for i, version := range versions {
+		assert.Equal(t, want[i], use(forth, version), "after the versions before it: %s", version)
+	}
+	for i, version := range slices.Backward(versions) {
+		assert.Equal(t, want[i], use(back, version), "after the versions behind it: %s", version)
+	}
+}
+
+// A field keeps the bytes of its default, which stand in for a field that the
+// writer lacks. Those that one Config had written with its type converters were
+// then read by every other.
+func TestFix_ConvertedDefaultsStayWithTheirConfig(t *testing.T) {
+	record := func(more string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.Tagged","fields":[
+			{"name":"id","type":"int"}`+more+`]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	reader := record(`,{"name":"tags","type":{"type":"array","items":"string"},"default":["new"]}`)
+	converting := func(convert func(string) string) avro.API {
+		api := avro.Config{}.Freeze()
+		api.RegisterTypeConverters(avro.TypeConversionFuncs{
+			AvroType:              avro.String,
+			EncoderTypeConversion: func(in any, _ avro.Schema) (any, error) { return convert(in.(string)), nil },
+		})
+		return api
+	}
+	plain, upper, quoted := avro.Config{}.Freeze(), converting(strings.ToUpper), converting(strconv.Quote)
+	want := map[avro.API]string{plain: "new", upper: "NEW", quoted: `"new"`}
+	for _, order := range [][]avro.API{{plain, upper, quoted}, {upper, quoted, plain}, {quoted, plain, upper}} {
+		resolved, err := avro.NewSchemaCompatibility().Resolve(reader, record(""))
+		require.NoError(t, err)
+		for _, api := range order {
+			var got any
+			require.NoError(t, api.Unmarshal(resolved, []byte{2}, &got))
+			assert.Equal(t, map[string]any{"id": 1, "tags": []any{want[api]}}, got)
+		}
+	}
+}
+
+// Only a program can make a decimal with a scale below 0, and every codec
+// refuses it. Its text left the scale out, as that of scale 0 does, so a Config
+// that had met the one refused the other too.
+func TestFix_DecimalsOfUnlikeScalesShareNoCodec(t *testing.T) {
+	price := big.NewRat(5, 1)
+	for name, tc := range map[string]struct {
+		schema func(decimal avro.LogicalSchema) (avro.Schema, error)
+		data   []byte
+	}{
+		"bytes": {
+			func(decimal avro.LogicalSchema) (avro.Schema, error) {
+				return avro.NewPrimitiveSchema(avro.Bytes, decimal), nil
+			},
+			[]byte{2, 5},
+		},
+		"fixed": {
+			func(decimal avro.LogicalSchema) (avro.Schema, error) {
+				return avro.NewFixedSchema("Price", "fixes", 1, decimal)
+			},
+			[]byte{5},
+		},
+	} {
+		below, err := tc.schema(avro.NewDecimalLogicalSchema(2, -1))
+		require.NoError(t, err)
+		zero, err := tc.schema(avro.NewDecimalLogicalSchema(2, 0))
+		require.NoError(t, err)
+
+		api := avro.Config{}.Freeze()
+		var got any
+		require.ErrorContains(t, api.Unmarshal(below, tc.data, &got), "scale -1 is negative", name)
+		_, err = api.Marshal(below, price)
+		require.ErrorContains(t, err, "scale -1 is negative", name)
+
+		assert.NoError(t, api.Unmarshal(zero, tc.data, &got), name)
+		assert.Equal(t, price, got, name)
+		data, err := api.Marshal(zero, price)
+		assert.NoError(t, err, name)
+		assert.Equal(t, tc.data, data, name)
+	}
+}
+
+// deepSchema is a schema that nests records, and a value of it.
+type deepSchema struct {
+	text string
+	data []byte
+}
+
+// deepSchemas returns schemas of n records. Each holds a list of the one before
+// it, which it names, or holds the next one itself. The innermost holds an int.
+func deepSchemas(n int) map[string]deepSchema {
+	const innermost = `{"type":"record","name":"fixes.deep.R0","fields":[{"name":"n","type":"int"}]}`
+	fields, data := []string{`{"name":"f0","type":` + innermost + `}`}, []byte{2}
+	for i := 1; i < n; i++ {
+		fields = append(fields, fmt.Sprintf(`{"name":"f%d","type":["null",{"type":"record","name":"fixes.deep.R%d","fields":[
+			{"name":"r","type":{"type":"array","items":"fixes.deep.R%d"}}]}]}`, i, i, i-1))
+		data = append(data, 2, 0)
+	}
+	var nested strings.Builder
+	for i := n - 1; i > 0; i-- {
+		fmt.Fprintf(&nested, `{"type":"record","name":"fixes.deep.R%d","fields":[{"name":"r","type":`, i)
+	}
+	nested.WriteString(innermost + strings.Repeat(`}]}`, n-1))
+	return map[string]deepSchema{
+		"named":  {`{"type":"record","name":"fixes.deep.Top","fields":[` + strings.Join(fields, ",") + `]}`, data},
+		"nested": {nested.String(), []byte{2}},
+	}
+}
+
+// To build the codecs of a schema, each record in it was found by a hash of
+// all that it holds, and its text was copied once for each level around it. A
+// schema of 100 KB, from a file's header or a registry, could take 46 seconds
+// to read its first value, and one of 1 MB kept gigabytes. The work of each
+// step here is counted by what it allocates.
+func TestFix_DeepSchemasCostWhatTheirSizeCosts(t *testing.T) {
+	for name, deep := range deepSchemas(400) {
+		parse := func() avro.Schema {
+			schema, err := avro.ParseWithCache(deep.text, "", &avro.SchemaCache{})
+			require.NoError(t, err)
+			return schema
+		}
+		read := func(schema avro.Schema, into any) error {
+			return avro.Config{}.Freeze().Unmarshal(schema, deep.data, into)
+		}
+		writer := parse()
+		var value any
+		require.NoError(t, read(writer, &value))
+		for step, do := range map[string]func(schema avro.Schema) error{
+			"text":     func(schema avro.Schema) error { _ = schema.String(); return nil },
+			"identity": func(schema avro.Schema) error { _ = schema.CacheFingerprint(); return nil },
+			"JSON":     func(schema avro.Schema) error { _, err := json.Marshal(schema); return err },
+			"reading":  func(schema avro.Schema) error { return read(schema, new(any)) },
+			"writing": func(schema avro.Schema) error {
+				_, err := avro.Config{}.Freeze().Marshal(schema, value)
+				return err
+			},
+			"skipping": func(schema avro.Schema) error {
+				return read(schema, new(struct {
+					Other int `avro:"other"`
+				}))
+			},
+			"resolving": func(schema avro.Schema) error {
+				_, err := avro.NewSchemaCompatibility().Resolve(schema, writer)
+				return err
+			},
+		} {
+			// A schema keeps its identity, so each step has one of its own.
+			schema := parse()
+			var err error
+			n := allocatedBy(func() { err = do(schema) })
+			require.NoError(t, err, "%s: %s", name, step)
+			t.Logf("%s, %d KiB: %s allocated %d KiB", name, len(deep.text)>>10, step, n>>10)
+			assert.Less(t, n, uint64(8<<20), "%s: %s", name, step)
+		}
+	}
+}
+
+// A schema that is put together with the constructors can hold a type in two
+// places. To find its codecs its text was made, which has the type in full at
+// both. For records of 30 levels, that each hold the next one twice, that is a
+// billion records.
+func TestFix_TypesHeldTwiceAreLookedAtOnce(t *testing.T) {
+	record, err := avro.NewRecordSchema("R0", "fixes.held.twice", nil)
+	require.NoError(t, err)
+	for i := range 20 {
+		fields := make([]*avro.Field, 2)
+		for j, name := range []string{"a", "b"} {
+			fields[j], err = avro.NewField(name, record)
+			require.NoError(t, err)
+		}
+		record, err = avro.NewRecordSchema(fmt.Sprintf("R%d", i+1), "fixes.held.twice", fields)
+		require.NoError(t, err)
+	}
+
+	n := allocatedBy(func() { err = avro.Config{}.Freeze().Unmarshal(record, nil, &struct{}{}) })
+	require.NoError(t, err)
+	t.Logf("allocated %d KiB", n>>10)
+	assert.Less(t, n, uint64(8<<20))
+}
+
+// A null inside the default of a record, an array or a map was held as a value
+// of a private type, which no encoder knows. So a value without the field could
+// not be written, nor read from a writer that lacks the field.
+func TestFix_DefaultsHoldNulls(t *testing.T) {
+	const address = `{"type":"record","name":"Address","fields":[
+		{"name":"street","type":["null","string"],"default":null},{"name":"zip","type":"int","default":7}]}`
+	for name, tc := range map[string]struct {
+		typ, def string
+		want     any
+		data     []byte
+	}{
+		"a record":                 {address, `{"street":null}`, map[string]any{"street": nil, "zip": 7}, []byte{0, 14}},
+		"a record with nulls left": {address, `{}`, map[string]any{"street": nil, "zip": 7}, []byte{0, 14}},
+		"an array":                 {`{"type":"array","items":["null","int"]}`, `[null]`, []any{nil}, []byte{1, 2, 0, 0}},
+		"a map":                    {`{"type":"map","values":["null","int"]}`, `{"k":null}`, map[string]any{"k": nil}, []byte{1, 6, 2, 'k', 0, 0}},
+	} {
+		parse := func(fields string) avro.Schema {
+			schema, err := avro.ParseWithCache(`{"type":"record","name":"Order","fields":[`+fields+`]}`, "", &avro.SchemaCache{})
+			require.NoError(t, err, name)
+			return schema
+		}
+		schema := parse(fmt.Sprintf(`{"name":"f","type":%s,"default":%s}`, tc.typ, tc.def))
+		assert.Equal(t, tc.want, schema.(*avro.RecordSchema).Fields()[0].Default(), name)
+
+		for _, value := range []any{map[string]any{}, struct{}{}} {
+			got, err := avro.Marshal(schema, value)
+			assert.NoError(t, err, "%s, from a %T", name, value)
+			assert.Equal(t, tc.data, got, "%s, from a %T", name, value)
+		}
+
+		resolved, err := avro.NewSchemaCompatibility().Resolve(schema, parse(""))
+		require.NoError(t, err, name)
+		var got any
+		assert.NoError(t, avro.Unmarshal(resolved, nil, &got), name)
+		assert.Equal(t, map[string]any{"f": tc.want}, got, name)
+	}
+}
+
+// To find the type of a reader's union that reads a type of the writer's, each
+// pair of the two was compared, and what came of it was kept. Two unions of
+// 2000 types took gigabytes.
+func TestFix_WideUnionsAreComparedByName(t *testing.T) {
+	const wide = 2000
+	types := make([]string, wide)
+	for i := range types {
+		types[i] = fmt.Sprintf(`{"type":"record","name":"fixes.wide.R%d","fields":[{"name":"n","type":"int"}]}`, i)
+	}
+	parse := func() avro.Schema {
+		schema, err := avro.ParseWithCache("["+strings.Join(types, ",")+"]", "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	reader, writer := parse(), parse()
+
+	var resolved avro.Schema
+	var err error
+	n := allocatedBy(func() { resolved, err = avro.NewSchemaCompatibility().Resolve(reader, writer) })
+	require.NoError(t, err)
+	assert.Equal(t, reader.String(), resolved.String())
+	t.Logf("allocated %d KiB", n>>10)
+	assert.Less(t, n, uint64(32<<20))
+}
+
+// Resolve compared the type that it takes of a reader's union with the writer's
+// again, with all that both hold, and so at each level of unions within each
+// other. A schema of 100 KB could take seconds.
+func TestFix_UnionsWithinUnionsAreResolvedOnce(t *testing.T) {
+	const levels = 500
+	parse := func(leaf string) avro.Schema {
+		text := strings.Repeat(`["null",{"type":"array","items":`, levels) + leaf + strings.Repeat(`}]`, levels)
+		schema, err := avro.ParseWithCache(text, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	reader, writer := parse(`"long"`), parse(`"int"`)
+
+	var err error
+	n := allocatedBy(func() { _, err = avro.NewSchemaCompatibility().Resolve(reader, writer) })
+	require.NoError(t, err)
+	t.Logf("allocated %d KiB", n>>10)
+	assert.Less(t, n, uint64(4<<20))
+}
+
+// textSymbol and appendedSymbol are symbols of an enum that write themselves.
+type (
+	textSymbol     struct{ symbol string }
+	appendedSymbol struct{ textSymbol }
+)
+
+func (s textSymbol) MarshalText() ([]byte, error) { return []byte(s.symbol), nil }
+
+func (s appendedSymbol) AppendText(b []byte) ([]byte, error) { return append(b, s.symbol...), nil }
+
+// A symbol of an enum, and a type of a union, was looked for among all of them
+// for each value. A program that writes again what it reads of a stranger's
+// file, with the schema of the file, could take minutes for a megabyte of it.
+func TestFix_SymbolsAndUnionTypesAreNotSearchedFor(t *testing.T) {
+	const count, few, many = 2000, 10, 20_000
+	enum := func(symbols int) string {
+		names := make([]string, symbols)
+		for i := range names {
+			names[i] = fmt.Sprintf(`"S%d"`, i)
+		}
+		return `{"type":"enum","name":"fixes.many.Symbols","symbols":[` + strings.Join(names, ",") + `]}`
+	}
+	union := func(n int) string {
+		types := make([]string, n)
+		for i := range types {
+			types[i] = fmt.Sprintf(`{"type":"fixed","name":"fixes.many.T%d","size":1}`, i)
+		}
+		return `[` + strings.Join(types, ",") + `]`
+	}
+	list := func(items string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"array","items":`+items+`}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	write := func(items string, value any) func() error {
+		schema, values, api := list(items), slices.Repeat([]any{value}, count), avro.Config{}.Freeze()
+		return func() error { _, err := api.Marshal(schema, values); return err }
+	}
+	fastest := func(do func() error) time.Duration {
+		best := time.Duration(math.MaxInt64)
+		for range 6 {
+			start := time.Now()
+			require.NoError(t, do())
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+
+	for name, use := range map[string]func(n int) func() error{
+		"writing a symbol":             func(n int) func() error { return write(enum(n), fmt.Sprintf("S%d", n-1)) },
+		"writing a symbol as a text":   func(n int) func() error { return write(enum(n), textSymbol{fmt.Sprintf("S%d", n-1)}) },
+		"writing a symbol into a text": func(n int) func() error { return write(enum(n), appendedSymbol{textSymbol{fmt.Sprintf("S%d", n-1)}}) },
+		"writing a type of a union": func(n int) func() error {
+			return write(union(n), map[string]any{fmt.Sprintf("fixes.many.T%d", n-1): [1]byte{7}})
+		},
+		"reading another enum's symbol": func(n int) func() error {
+			resolved, err := avro.NewSchemaCompatibility().Resolve(list(enum(n)), list(enum(n-1)))
+			require.NoError(t, err)
+			data := append(longs(count), bytes.Repeat(longs(int64(n-2)), count)...)
+			data = append(data, 0)
+			api := avro.Config{}.Freeze()
+			want := slices.Repeat([]string{fmt.Sprintf("S%d", n-2)}, count)
+			return func() error {
+				var got []string
+				err := api.Unmarshal(resolved, data, &got)
+				require.Equal(t, want, got)
+				return err
+			}
+		},
+	} {
+		limit := 20*fastest(use(few)) + 5*time.Millisecond
+		took := fastest(use(many))
+		t.Logf("%s: %v, with %d names %v", name, took, few, limit)
+		assert.Less(t, took, limit, name)
+	}
+}
+
+// Reading a union into an interface built the decoder of its branch anew for
+// each value, if the branch's type is not registered: a message of 1000 values
+// did the work of 1000 first messages.
+func TestFix_UnionIntoAnyBuildsItsDecodersOnce(t *testing.T) {
+	var kinds strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&kinds, `,{"type":"record","name":"fixes.event.K%d","fields":[{"name":"n","type":"int"}]}`, i)
+	}
+	schema, err := avro.ParseWithCache(`{"type":"array","items":["null",
+		{"type":"record","name":"fixes.event.Event","fields":[{"name":"kind","type":["null"`+kinds.String()+`]}]}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	const count = 1000
+	data := append(longs(count), bytes.Repeat(longs(1, 0), count)...)
+	data = append(data, 0)
+
+	var got any
+	n := allocatedBy(func() { err = avro.Config{}.Freeze().Unmarshal(schema, data, &got) })
+	require.NoError(t, err)
+	want := map[string]any{"fixes.event.Event": map[string]any{"kind": nil}}
+	assert.Equal(t, slices.Repeat([]any{want}, count), got)
+	t.Logf("allocated %d KiB", n>>10)
+	assert.Less(t, n, uint64(4<<20))
+}
+
+// Skipping a record took a step for each of its fields, also for those that
+// take no bytes, and for each record around a single field. With a schema made
+// for it, each byte of data then cost thousands of steps.
+func TestFix_SkippingCostsWhatTheDataCosts(t *testing.T) {
+	const count, wide = 20_000, 4000
+	var nulls strings.Builder
+	for i := range wide {
+		fmt.Fprintf(&nulls, `{"name":"f%d","type":"null"},`, i)
+	}
+	data := append(longs(count), bytes.Repeat(longs(7), count)...)
+	data = append(data, 0, 8)
+	type noList struct {
+		N int `avro:"n"`
+	}
+	type noFields struct {
+		List []noList `avro:"list"`
+		N    int      `avro:"n"`
+	}
+	fastest := func(item string, into func() any) time.Duration {
+		schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.skip.Top","fields":[
+			{"name":"list","type":{"type":"array","items":`+item+`}},{"name":"n","type":"int"}]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		api := avro.Config{}.Freeze()
+		best := time.Duration(math.MaxInt64)
+		for range 6 {
+			got := into()
+			start := time.Now()
+			require.NoError(t, api.Unmarshal(schema, data, got))
+			best = min(best, time.Since(start))
+			assert.EqualValues(t, 4, reflect.ValueOf(got).Elem().FieldByName("N").Int())
+		}
+		return best
+	}
+
+	for name, into := range map[string]func() any{
+		"with no list":   func() any { return &noList{} },
+		"with no fields": func() any { return &noFields{} },
+	} {
+		narrow := fastest(`{"type":"record","name":"fixes.skip.R","fields":[{"name":"n","type":"int"}]}`, into)
+		limit := 20*narrow + 5*time.Millisecond
+		for what, item := range map[string]string{
+			"null fields":    `{"type":"record","name":"fixes.skip.R","fields":[` + nulls.String() + `{"name":"n","type":"int"}]}`,
+			"nested records": deepSchemas(500)["nested"].text,
+		} {
+			took := fastest(item, into)
+			t.Logf("%s, a struct %s: %v, a record of one field %v", what, name, took, narrow)
+			assert.Less(t, took, limit, "%s, a struct %s, where a record of one field took %v", what, name, narrow)
+		}
+	}
+}
+
+// Under a schema that Resolve made, reading a record into a map took a step and
+// an allocation for each of the writer's fields that the reader lacks, also for
+// those that take no bytes.
+func TestFix_ResolvedRecordsSkipOnlyWhatTakesBytes(t *testing.T) {
+	const count = 1000
+	list := func(fields string) avro.Schema {
+		schema, err := avro.ParseWithCache(`{"type":"array","items":{"type":"record","name":"fixes.lacks.R","fields":[`+fields+`{"name":"n","type":"int"}]}}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	var nulls strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&nulls, `{"name":"f%d","type":"null"},`, i)
+	}
+	resolved, err := avro.NewSchemaCompatibility().Resolve(list(""), list(nulls.String()))
+	require.NoError(t, err)
+	data := append(append(longs(count), bytes.Repeat(longs(7), count)...), 0)
+
+	var got any
+	n := allocatedBy(func() { err = avro.Config{}.Freeze().Unmarshal(resolved, data, &got) })
+	require.NoError(t, err)
+	assert.Equal(t, slices.Repeat([]any{map[string]any{"n": 7}}, count), got)
+	t.Logf("allocated %d KiB", n>>10)
+	assert.Less(t, n, uint64(8<<20))
+}
+
+// A record whose fields all take no bytes comes out of nothing, and so do the
+// records within it. If each has two fields of the next, a schema of 2 KB
+// stands for a billion of them, and reading one value, from no data, did not
+// end. They count now as an array's elements that take no bytes do.
+func TestFix_RecordsThatTakeNoBytesAreCounted(t *testing.T) {
+	parse := func(levels int) avro.Schema {
+		text := `{"type":"record","name":"fixes.empty.R0","fields":[]}`
+		for i := range levels {
+			text = fmt.Sprintf(`{"type":"record","name":"fixes.empty.R%d","fields":[{"name":"a","type":%s},{"name":"b","type":"fixes.empty.R%d"}]}`, i+1, text, i)
+		}
+		schema, err := avro.ParseWithCache(text, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return schema
+	}
+	type tree struct {
+		A *tree `avro:"a"`
+		B *tree `avro:"b"`
+	}
+	// Other fields that take no bytes are no more than the schema says.
+	var nulls strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&nulls, `,{"name":"f%d","type":"null"}`, i)
+	}
+	wide, err := avro.ParseWithCache(`{"type":"record","name":"fixes.empty.Wide","fields":[{"name":"f","type":"null"}`+nulls.String()+`]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	leaf := map[string]any{}
+	one := map[string]any{"a": leaf, "b": leaf}
+	for name, tc := range map[string]struct {
+		read func(schema avro.Schema) (any, error)
+		want any
+	}{
+		"into an interface": {
+			read: func(schema avro.Schema) (got any, err error) {
+				err = avro.Unmarshal(schema, nil, &got)
+				return got, err
+			},
+			want: map[string]any{"a": one, "b": one},
+		},
+		"into a struct": {
+			read: func(schema avro.Schema) (any, error) {
+				var got tree
+				err := avro.Unmarshal(schema, nil, &got)
+				return got, err
+			},
+			want: tree{A: &tree{A: &tree{}, B: &tree{}}, B: &tree{A: &tree{}, B: &tree{}}},
+		},
+		"with ReadNext": {
+			read: func(schema avro.Schema) (any, error) {
+				r := avro.NewReader(nil, 0).Reset(nil)
+				got := r.ReadNext(schema)
+				return got, r.Error
+			},
+			want: map[string]any{"a": one, "b": one},
+		},
+	} {
+		got, err := tc.read(parse(2))
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.want, got, name)
+		_, err = tc.read(parse(9))
+		assert.NoError(t, err, name)
+		_, err = tc.read(wide)
+		assert.NoError(t, err, name)
+		_, err = tc.read(parse(20))
+		assert.ErrorContains(t, err, "take no bytes", name)
+	}
+}
+
+// Compatible takes two records that it meets again inside themselves to fit.
+// If they turned out not to, what it had found to fit on that ground stayed
+// so. It then accepted a writer whose data lacks a field of the reader's, and
+// Resolve read that field out of the data that follows, or took a branch of
+// the reader's union that does not fit.
+func TestFix_CompatibleForgetsWhatRestedOnAMisfit(t *testing.T) {
+	parse := func(schema string) avro.Schema {
+		parsed, err := avro.ParseWithCache(schema, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return parsed
+	}
+	page := func(top, box string) string {
+		return `{"type":"record","name":"fixes.Page","fields":[{"name":"top","type":` + top + `},{"name":"box","type":` + box + `}]}`
+	}
+	const (
+		// The first cannot read the writer's items, which have no price.
+		items = `[{"type":"record","name":"fixes.v1.Item","fields":[
+			{"name":"box","type":{"type":"record","name":"fixes.v1.Box","fields":[{"name":"items","type":{"type":"array","items":"fixes.v1.Item"}}]}},
+			{"name":"price","type":"long"}]},
+			{"type":"record","name":"fixes.v2.Item","fields":[{"name":"name","type":"string"}]}]`
+		box2   = `{"type":"record","name":"fixes.v2.Box","fields":[{"name":"items","type":{"type":"array","items":"fixes.v2.Item"}}]}`
+		items3 = `{"type":"record","name":"fixes.v3.Item","fields":[
+			{"name":"box","type":{"type":"record","name":"fixes.v3.Box","fields":[{"name":"items","type":{"type":"array","items":"fixes.v3.Item"}}]}},
+			{"name":"name","type":"string"}]}`
+	)
+	writer := parse(page(items3, `"fixes.v3.Box"`))
+	item := map[string]any{"box": map[string]any{"items": []any{}}, "name": "tea"}
+	data, err := avro.Marshal(writer, map[string]any{"top": item, "box": map[string]any{"items": []any{item, item}}})
+	require.NoError(t, err)
+
+	const want = "reader field price is missing in writer schema and has no default"
+	reader := parse(page(items, `"fixes.v1.Box"`))
+	assert.ErrorContains(t, avro.NewSchemaCompatibility().Compatible(reader, writer), want)
+	resolved, err := avro.NewSchemaCompatibility().Resolve(reader, writer)
+	if !assert.ErrorContains(t, err, want) {
+		var got any
+		err = avro.Unmarshal(resolved, data, &got)
+		t.Errorf("decoded %v, %v", got, err)
+	}
+
+	reader = parse(page(items, `["fixes.v1.Box",`+box2+`]`))
+	resolved, err = avro.NewSchemaCompatibility().Resolve(reader, writer)
+	require.NoError(t, err)
+	var got any
+	require.NoError(t, avro.Unmarshal(resolved, data, &got))
+	tea := map[string]any{"name": "tea"}
+	assert.Equal(t, map[string]any{"top": tea, "box": map[string]any{"items": []any{tea, tea}}}, got)
+}
+
+// nodeTree is a program's own schema of a tree. Its nodes are of several types,
+// each called Node in a namespace of its own, and can hold any of them.
+func nodeTree(types int) string {
+	var define func(i int) string
+	define = func(i int) string {
+		held := make([]string, types)
+		for j := range held {
+			held[j] = fmt.Sprintf(`"fixes.v%d.Node"`, j)
+		}
+		if i+1 < types {
+			held[i+1] = define(i + 1)
+		}
+		return fmt.Sprintf(`{"type":"record","name":"fixes.v%d.Node","fields":[{"name":"id","type":"int"},
+			{"name":"next","type":["null",%s],"default":null}]}`, i, strings.Join(held, ","))
+	}
+	return define(0)
+}
+
+// nodeRing is a schema whose types are called Node too, but each holds the next
+// one, and the last the first.
+func nodeRing(types int) string {
+	next := `"fixes.v0.Node"`
+	for i := types - 1; i >= 0; i-- {
+		next = fmt.Sprintf(`{"type":"record","name":"fixes.v%d.Node","fields":[{"name":"id","type":"int"},{"name":"next","type":%s}]}`, i, next)
+	}
+	return next
+}
+
+// nodeChain is a stranger's schema. Its records are called Node as well, and
+// each holds the one before. The first holds the last. id is the type of their
+// field of that name.
+func nodeChain(records int, id string) string {
+	var others strings.Builder
+	last := "fixes.a"
+	for i := range records {
+		this := fmt.Sprintf("fixes.a%d", i)
+		fmt.Fprintf(&others, `,{"type":"record","name":"%s.Node","fields":[{"name":"id","type":"%s"},{"name":"next","type":"%s.Node"}]}`, this, id, last)
+		last = this
+	}
+	return fmt.Sprintf(`{"type":"record","name":"fixes.a.Node","fields":[{"name":"others","type":["null"%s]},
+		{"name":"id","type":"%s"},{"name":"next","type":"%s.Node"}]}`, others.String(), id, last)
+}
+
+// Compatible went from one pair of types to the next by calls within calls. A
+// stranger's schema of 3 MB, in which each record holds the one before, can lead
+// through a million pairs with 40 types, which is more than the stack takes.
+func TestFix_CompatibleGoesNoDeeperThanTheText(t *testing.T) {
+	for name, reader := range map[string]string{"tree": nodeTree(40), "ring": nodeRing(40)} {
+		t.Run(name, func(t *testing.T) {
+			inChild(t, func() {
+				debug.SetMaxStack(16 << 20)
+				writer := avro.MustParse(nodeChain(2000, "int"))
+				if err := avro.NewSchemaCompatibility().Compatible(avro.MustParse(reader), writer); err != nil {
+					childFail(err.Error())
+				}
+			})
+		})
+	}
+}
+
+// countedInt is an int that counts how often it is looked at.
+type countedInt struct {
+	avro.Schema
+
+	looks *int
+}
+
+func (c countedInt) Type() avro.Type {
+	*c.looks++
+	return c.Schema.Type()
+}
+
+// A record of the writer's may fit each type of the reader's union that has its
+// short name, as the envelopes have that Debezium writes for unlike tables. Most
+// often the first of them does, so there is no need to compare it with the
+// others. To compare a writer's schema of 1 MB with all of 20 types that hold
+// each other took 5 s and 800 MB.
+func TestFix_TypesOfOneShortNameAreComparedInTurn(t *testing.T) {
+	envelopes := func(namespace string, types int, id string) string {
+		text := make([]string, types)
+		for i := range text {
+			text[i] = fmt.Sprintf(`{"type":"record","name":"fixes.%s%d.Envelope","fields":[{"name":"id","type":"%s"}]}`, namespace, i, id)
+		}
+		return "[" + strings.Join(text, ",") + "]"
+	}
+	const records, counted = 200, "fixes.Counted"
+	for name, tc := range map[string]struct {
+		reader func(types int) string
+		writer string
+	}{
+		"beside each other": {func(types int) string { return envelopes("v", types, "int") }, envelopes("a", records, counted)},
+		"in each other":     {nodeTree, nodeChain(records, counted)},
+	} {
+		var looks int
+		cache := &avro.SchemaCache{}
+		cache.Add(counted, countedInt{Schema: avro.NewPrimitiveSchema(avro.Int, nil), looks: &looks})
+		writer, err := avro.ParseWithCache(tc.writer, "", cache)
+		require.NoError(t, err, name)
+		compare := func(types int) int {
+			reader, err := avro.ParseWithCache(tc.reader(types), "", &avro.SchemaCache{})
+			require.NoError(t, err, name)
+			looks = 0
+			require.NoError(t, avro.NewSchemaCompatibility().Compatible(reader, writer), name)
+			_, err = avro.NewSchemaCompatibility().Resolve(reader, writer)
+			require.NoError(t, err, name)
+			return looks
+		}
+		one, twenty := compare(1), compare(20)
+		t.Logf("%s: looked at %d times with one type, and %d with 20", name, one, twenty)
+		assert.Less(t, twenty, 2*one, name)
+	}
+}
+
+// Compatible looked for each field of the reader in the writer, and Resolve
+// for each field of the writer in the reader. With aliases these can differ: a
+// field that got nothing of the writer's and has no default was then read out
+// of the data that follows, and a renamed field took its old name's value from
+// a writer that writes both.
+func TestFix_FieldAliasesAreResolvedOneWay(t *testing.T) {
+	record := func(fields string) avro.Schema {
+		parsed, err := avro.ParseWithCache(`{"type":"record","name":"fixes.Renamed","fields":[`+fields+`]}`, "", &avro.SchemaCache{})
+		require.NoError(t, err)
+		return parsed
+	}
+	const (
+		renamed = `{"name":"total","type":"long","aliases":["amount"]}`
+		amount  = `{"name":"amount","type":"long"}`
+		total   = `{"name":"total","type":"long"}`
+		text    = `{"name":"amount","type":"string"}`
+		note    = `,{"name":"note","type":"string"}`
+
+		missing = "reader field amount is missing in writer schema and has no default"
+		misfit  = "reader schema long not compatible with writer schema string"
+	)
+	for _, tc := range []struct {
+		name, reader, writer string
+		value                map[string]any
+		want                 any // Or the error, a string.
+	}{
+		{"another field has the alias as its name", renamed + `,` + amount, amount + note, map[string]any{"amount": int64(7), "note": "x"}, missing},
+		{
+			"another field has the alias as its name, and a default", renamed + `,{"name":"amount","type":"long","default":1}`, amount + note,
+			map[string]any{"amount": int64(7), "note": "x"},
+			map[string]any{"total": int64(7), "amount": int64(1)},
+		},
+		{"the writer has both, the old one last", renamed, total + `,` + amount, map[string]any{"total": int64(1), "amount": int64(2)}, map[string]any{"total": int64(1)}},
+		{"the writer has both, the old one first", renamed, amount + `,` + total, map[string]any{"total": int64(1), "amount": int64(2)}, map[string]any{"total": int64(1)}},
+		{"the writer has both, the old one of another type", renamed, total + `,` + text, map[string]any{"total": int64(1), "amount": "two"}, map[string]any{"total": int64(1)}},
+		{"the writer has the old one", renamed, amount, map[string]any{"amount": int64(2)}, map[string]any{"total": int64(2)}},
+		{
+			"the writer has two old ones, one of another type", `{"name":"total","type":"long","aliases":["sum","amount"]}`, `{"name":"sum","type":"long"},` + text,
+			map[string]any{"sum": int64(1), "amount": "two"},
+			misfit,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, writer := record(tc.reader), record(tc.writer)
+			data, err := avro.Marshal(writer, tc.value)
+			require.NoError(t, err)
+			err = avro.NewSchemaCompatibility().Compatible(reader, writer)
+			resolved, resolveErr := avro.NewSchemaCompatibility().Resolve(reader, writer)
+			if want, ok := tc.want.(string); ok {
+				assert.ErrorContains(t, err, want)
+				if !assert.ErrorContains(t, resolveErr, want) && resolveErr == nil {
+					var got any
+					err = avro.Unmarshal(resolved, data, &got)
+					t.Errorf("decoded %v, %v", got, err)
+				}
+				return
+			}
+			assert.NoError(t, err)
+			require.NoError(t, resolveErr)
+			var got any
+			require.NoError(t, avro.Unmarshal(resolved, data, &got))
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// nestedDefaults returns the text of a record of n levels. Each has two fields
+// of the level below it, whose defaults leave everything out.
+func nestedDefaults(n int) string {
+	text := `{"type":"record","name":"fixes.twice.R0","fields":[{"name":"n","type":"int","default":7}]}`
+	for i := range n {
+		text = fmt.Sprintf(`{"type":"record","name":"fixes.twice.R%d","fields":[
+			{"name":"a","type":%s,"default":{}},{"name":"b","type":"fixes.twice.R%d","default":{}}]}`, i+1, text, i)
+	}
+	return text
+}
+
+// The default of a record takes over the defaults of the fields that it leaves
+// out, and each name takes over the namespace around it. So a short text can
+// stand for a huge schema: one of 4 KB did not finish parsing, and one of 100
+// KB took 2.6 GB.
+func TestFix_SchemaThatStandsForTooMuchIsRefused(t *testing.T) {
+	const count = 1000
+	repeat := func(format string) string {
+		var sb strings.Builder
+		for i := range count {
+			fmt.Fprintf(&sb, format, i)
+		}
+		return sb.String()
+	}
+	// many returns a record with a default of many records of the given fields,
+	// each of which leaves its fields out.
+	many := func(fields string) string {
+		return `{"type":"record","name":"fixes.Many","fields":[
+			{"name":"one","type":{"type":"record","name":"fixes.One","fields":[` + fields + `]}},
+			{"name":"all","type":{"type":"array","items":"fixes.One"},"default":[{}` + strings.Repeat(`,{}`, count) + `]}]}`
+	}
+	long := strings.Repeat("n", 64<<10)
+	// within returns a record with the given fields and a long namespace.
+	within := func(more, fields string) string {
+		return `{"type":"record","name":"R","namespace":"` + long + `",` + more + `"fields":[{"name":"f","type":"int"}` + fields + `]}`
+	}
+	for name, text := range map[string]string{
+		"defaults within defaults":        nestedDefaults(20),
+		"many defaults":                   many(`{"name":"f","type":"int","default":0}` + repeat(`,{"name":"f%d","type":"int","default":0}`)),
+		"defaults of a long name":         many(`{"name":"` + long + `","type":"int","default":0}`),
+		"defaults of a long text":         many(`{"name":"f","type":"string","default":"` + long + `"}`),
+		"defaults with a key of no field": many(`{"name":"f","type":{"type":"record","name":"fixes.None","fields":[]},"default":{"` + long + `":0}}`),
+		"aliases":                         within(`"aliases":["a"`+repeat(`,"a%d"`)+`],`, ""),
+		"fixed types":                     within("", repeat(`,{"name":"f%[1]d","type":{"type":"fixed","name":"t%[1]d","size":1}}`)),
+		"enums":                           within("", repeat(`,{"name":"f%[1]d","type":{"type":"enum","name":"t%[1]d","symbols":["A"]}}`)),
+		"records":                         within("", repeat(`,{"name":"f%[1]d","type":{"type":"record","name":"t%[1]d","fields":[]}}`)),
+		"references":                      within("", repeat(`,{"name":"f%d","type":["null","R"]}`)),
+	} {
+		var err error
+		n := allocatedBy(func() { _, err = avro.ParseWithCache(text, "", &avro.SchemaCache{}) })
+		t.Logf("%s: %d KiB of text allocated %d KiB", name, len(text)>>10, n>>10)
+		assert.ErrorContains(t, err, "take too much when written in full", name)
+		assert.Less(t, n, uint64(96<<20), name)
+	}
+
+	schema, err := avro.ParseWithCache(nestedDefaults(10), "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	def := schema.(*avro.RecordSchema).Fields()[1].Default()
+	for range 9 {
+		def = def.(map[string]any)["b"]
+	}
+	assert.Equal(t, map[string]any{"n": 7}, def)
+}
+
+// The default of a record that leaves out a field of bytes, or of a fixed, was
+// refused, though that field has a default.
+func TestFix_RecordDefaultTakesOverBytes(t *testing.T) {
+	schema, err := avro.ParseWithCache(`{"type":"record","name":"fixes.Outer","fields":[{"name":"r","default":{},"type":
+		{"type":"record","name":"fixes.Inner","fields":[
+			{"name":"b","type":"bytes","default":"\u00ff"},
+			{"name":"f","type":{"type":"fixed","name":"fixes.Two","size":2},"default":"\u0001\u0002"},
+			{"name":"s","type":"string","default":"s"}]}}]}`, "", &avro.SchemaCache{})
+	require.NoError(t, err)
+	for _, v := range []any{map[string]any{}, struct{}{}} {
+		data, err := avro.Marshal(schema, v)
+		require.NoError(t, err)
+		assert.Equal(t, []byte{2, 0xff, 1, 2, 2, 's'}, data)
+	}
 }

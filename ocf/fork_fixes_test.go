@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -187,4 +189,257 @@ func TestFix_EncoderCarriesOnAfterAFailedRecord(t *testing.T) {
 	}
 	require.NoError(t, dec.Error())
 	assert.Equal(t, []pair{{A: 1, B: "X"}, {A: 3, B: "Y"}}, got)
+}
+
+// headerFile returns a container file that holds a header and no blocks.
+func headerFile(t *testing.T, schema, codec string) []byte {
+	t.Helper()
+	file, err := avro.Marshal(ocf.HeaderSchema, ocf.Header{
+		Magic: [4]byte{'O', 'b', 'j', 1},
+		Meta:  map[string][]byte{"avro.schema": []byte(schema), "avro.codec": []byte(codec)},
+	})
+	require.NoError(t, err)
+	return file
+}
+
+// openOnDisk writes file to disk and opens it to read and write, as an encoder
+// that appends to it wants it.
+func openOnDisk(t *testing.T, file []byte) *os.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "file.avro")
+	require.NoError(t, os.WriteFile(path, file, 0o600))
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+// Opening a file, to read it or to append to it, parsed its schema into
+// avro.DefaultSchemaCache. A file from anyone that defined a type by the name
+// of one of the application's replaced the type there, so the next schema the
+// application parsed that named it got the file's definition, with no error.
+func TestFix_AFileCannotReplaceTheApplicationsTypes(t *testing.T) {
+	file := headerFile(t, `{"type":"record","name":"ocffix.trust.Order","fields":[
+		{"name":"id","type":"long"},{"name":"x","type":"long"}]}`, "null")
+
+	for name, open := range map[string]func(t *testing.T) error{
+		"to read": func(*testing.T) error {
+			_, err := ocf.NewDecoder(bytes.NewReader(file))
+			return err
+		},
+		"to append": func(t *testing.T) error {
+			_, err := ocf.NewEncoder(`"long"`, openOnDisk(t, file))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			order := avro.MustParse(`{"type":"record","name":"ocffix.trust.Order","fields":[{"name":"id","type":"string"}]}`)
+			require.NoError(t, open(t))
+
+			basket, err := avro.Parse(`{"type":"record","name":"ocffix.trust.Basket","fields":[
+				{"name":"order","type":"ocffix.trust.Order"}]}`)
+			require.NoError(t, err)
+			assert.Equal(t, order.String(), basket.(*avro.RecordSchema).Fields()[0].Type().String())
+		})
+	}
+}
+
+// A file refused after its schema was parsed, for its codec or for a block cut
+// short, left its types in the schema cache.
+func TestFix_ARefusedFileLeavesNoTypesBehind(t *testing.T) {
+	const schema = `{"type":"record","name":"ocffix.refused.T","fields":[{"name":"a","type":"int"}]}`
+	unknownCodec := headerFile(t, schema, "no-such-codec")
+	cutShort := append(headerFile(t, schema, "null"), 2) // a block's count, and no more
+
+	read := func(file []byte) func(*testing.T, *avro.SchemaCache) error {
+		return func(_ *testing.T, cache *avro.SchemaCache) error {
+			_, err := ocf.NewDecoder(bytes.NewReader(file), ocf.WithDecoderSchemaCache(cache))
+			return err
+		}
+	}
+	appendTo := func(file []byte) func(*testing.T, *avro.SchemaCache) error {
+		return func(t *testing.T, cache *avro.SchemaCache) error {
+			_, err := ocf.NewEncoder(`"long"`, openOnDisk(t, file), ocf.WithEncoderSchemaCache(cache))
+			return err
+		}
+	}
+	for name, open := range map[string]func(*testing.T, *avro.SchemaCache) error{
+		"reading, unknown codec":     read(unknownCodec),
+		"appending, unknown codec":   appendTo(unknownCodec),
+		"appending, block cut short": appendTo(cutShort),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cache := &avro.SchemaCache{}
+			require.Error(t, open(t, cache))
+			assert.Nil(t, cache.Get("ocffix.refused.T"))
+		})
+	}
+}
+
+// The header was read and written with the config meant for the records, and
+// its Go struct has avro tags only. With any other Config.TagKey a new file
+// failed with "missing required field", and a good file was refused as "invalid
+// avro file".
+func TestFix_TheHeaderDoesNotUseTheRecordsTagKey(t *testing.T) {
+	const schema = `{"type":"record","name":"ocffix.Tagged","fields":[{"name":"a","type":"long"}]}`
+	type byJSON struct {
+		A int64 `json:"a"`
+	}
+	type byAvro struct {
+		A int64 `avro:"a"`
+	}
+	jsonTags := avro.Config{TagKey: "json"}.Freeze()
+
+	var file bytes.Buffer
+	enc, err := ocf.NewEncoder(schema, &file)
+	require.NoError(t, err)
+	require.NoError(t, enc.Encode(byAvro{A: 1}))
+	require.NoError(t, enc.Close())
+
+	records := func(t *testing.T, r io.Reader) []int64 {
+		t.Helper()
+		dec, err := ocf.NewDecoder(r)
+		require.NoError(t, err)
+		var got []int64
+		for dec.HasNext() {
+			var rec byAvro
+			require.NoError(t, dec.Decode(&rec))
+			got = append(got, rec.A)
+		}
+		require.NoError(t, dec.Error())
+		return got
+	}
+
+	t.Run("reading", func(t *testing.T) {
+		dec, err := ocf.NewDecoder(bytes.NewReader(file.Bytes()), ocf.WithDecoderConfig(jsonTags))
+		require.NoError(t, err)
+		require.True(t, dec.HasNext())
+		var rec byJSON
+		require.NoError(t, dec.Decode(&rec))
+		assert.Equal(t, byJSON{A: 1}, rec)
+	})
+
+	t.Run("appending", func(t *testing.T) {
+		f := openOnDisk(t, file.Bytes())
+		enc, err := ocf.NewEncoder(schema, f, ocf.WithEncodingConfig(jsonTags))
+		require.NoError(t, err)
+		require.NoError(t, enc.Encode(byJSON{A: 2}))
+		require.NoError(t, enc.Close())
+
+		_, err = f.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+		assert.Equal(t, []int64{1, 2}, records(t, f))
+	})
+
+	t.Run("writing", func(t *testing.T) {
+		var first, second bytes.Buffer
+		enc, err := ocf.NewEncoder(schema, &first, ocf.WithEncodingConfig(jsonTags))
+		require.NoError(t, err)
+		require.NoError(t, enc.Encode(byJSON{A: 3}))
+		require.NoError(t, enc.Reset(&second))
+		require.NoError(t, enc.Encode(byJSON{A: 4}))
+		require.NoError(t, enc.Close())
+
+		assert.Equal(t, []int64{3}, records(t, &first))
+		assert.Equal(t, []int64{4}, records(t, &second), "the file after Reset")
+	})
+
+	t.Run("as the application's default", func(t *testing.T) {
+		old := avro.DefaultConfig
+		avro.DefaultConfig = jsonTags
+		t.Cleanup(func() { avro.DefaultConfig = old })
+
+		var file bytes.Buffer
+		enc, err := ocf.NewEncoder(schema, &file)
+		require.NoError(t, err)
+		require.NoError(t, enc.Encode(byJSON{A: 5}))
+		require.NoError(t, enc.Close())
+
+		dec, err := ocf.NewDecoder(&file)
+		require.NoError(t, err)
+		require.True(t, dec.HasNext())
+		var rec byJSON
+		require.NoError(t, dec.Decode(&rec))
+		assert.Equal(t, byJSON{A: 5}, rec)
+	})
+}
+
+// The header counted towards the depth allowed to the records. It is a record
+// that holds a map, two levels, so a Config.MaxDepth of 1, which flat records
+// need no more than, refused every file.
+func TestFix_TheHeaderDoesNotUseTheRecordsDepth(t *testing.T) {
+	type flat struct {
+		A int64 `avro:"a"`
+	}
+	oneLevel := avro.Config{MaxDepth: 1}.Freeze()
+
+	var file bytes.Buffer
+	enc, err := ocf.NewEncoder(`{"type":"record","name":"ocffix.Flat","fields":[{"name":"a","type":"long"}]}`,
+		&file, ocf.WithEncodingConfig(oneLevel))
+	require.NoError(t, err)
+	require.NoError(t, enc.Encode(flat{A: 1}))
+	require.NoError(t, enc.Close())
+
+	dec, err := ocf.NewDecoder(&file, ocf.WithDecoderConfig(oneLevel))
+	require.NoError(t, err)
+	require.True(t, dec.HasNext())
+	var rec flat
+	require.NoError(t, dec.Decode(&rec))
+	assert.Equal(t, flat{A: 1}, rec)
+}
+
+// The header holds the schema as it prints, and one that comes from a cache, or
+// out of another schema, can name a type that it does not define. A file of
+// such a schema could not be read, but by a program whose shared cache held the
+// type.
+func TestFix_TheHeaderDefinesEveryTypeItNames(t *testing.T) {
+	cache := &avro.SchemaCache{}
+	order, err := avro.ParseWithCache(`{"type":"record","name":"ocffix.whole.Order","fields":[
+		{"name":"total","type":{"type":"record","name":"ocffix.whole.Money","fields":[
+			{"name":"state","type":{"type":"enum","name":"ocffix.whole.State","doc":"Whether it is paid.","symbols":["OK","PAID"]}},
+			{"name":"amount","type":{"type":"bytes","logicalType":"decimal","precision":9,"scale":2},"default":"\u0001"}]}},
+		{"name":"paid","type":["null","ocffix.whole.Money"]},
+		{"name":"line","type":{"type":"record","name":"ocffix.whole.Line","aliases":["Row"],"fields":[
+			{"name":"price","type":"ocffix.whole.Money"},{"name":"next","type":["null","ocffix.whole.Line"]}]}},
+		{"name":"lines","type":{"type":"array","items":"ocffix.whole.Line"}},
+		{"name":"states","type":{"type":"map","values":"ocffix.whole.State"}}]}`, "", cache)
+	require.NoError(t, err)
+	part := func(field int) avro.Schema { return order.(*avro.RecordSchema).Fields()[field].Type() }
+
+	money := map[string]any{"state": "PAID", "amount": big.NewRat(5, 4)}
+	line := map[string]any{"price": money, "next": nil}
+	for name, tc := range map[string]struct {
+		schema avro.Schema
+		value  any
+	}{
+		"a type of a cache": {cache.Get("ocffix.whole.Money"), money},
+		"a union":           {part(1), map[string]any{"ocffix.whole.Money": money}},
+		"a record":          {part(2), line},
+		"an array":          {part(3), []any{line, map[string]any{"price": money, "next": map[string]any{"ocffix.whole.Line": line}}}},
+		"a map":             {part(4), map[string]any{"a": "OK"}},
+		"one that is complete": {order, map[string]any{
+			"total": money, "paid": nil, "line": line, "lines": []any{}, "states": map[string]any{},
+		}},
+	} {
+		for marshaler, marshal := range map[string]func(avro.Schema) ([]byte, error){
+			"default": ocf.DefaultSchemaMarshaler, "full": ocf.FullSchemaMarshaler,
+		} {
+			t.Run(name+"/"+marshaler, func(t *testing.T) {
+				var file bytes.Buffer
+				enc, err := ocf.NewEncoderWithSchema(tc.schema, &file, ocf.WithSchemaMarshaler(marshal))
+				require.NoError(t, err)
+				require.NoError(t, enc.Encode(tc.value))
+				require.NoError(t, enc.Close())
+
+				// As another program reads it.
+				dec, err := ocf.NewDecoder(&file, ocf.WithDecoderSchemaCache(&avro.SchemaCache{}))
+				require.NoError(t, err)
+				require.True(t, dec.HasNext())
+				var got any
+				require.NoError(t, dec.Decode(&got))
+				assert.Equal(t, tc.value, got)
+				assert.Equal(t, marshaler == "full", strings.Contains(string(dec.Metadata()["avro.schema"]), "Whether it is paid."), "the docs")
+			})
+		}
+	}
 }
